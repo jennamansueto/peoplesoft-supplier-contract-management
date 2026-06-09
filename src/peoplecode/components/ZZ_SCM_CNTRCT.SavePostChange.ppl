@@ -1,0 +1,137 @@
+/**********************************************************************
+ * Component: ZZ_SCM_CNTRCT (Supplier Contract)
+ * Event:     SavePostChange
+ * 
+ * Post-save processing: workflow initiation, notifications, KK posting.
+ *
+ * History:
+ *   2018-04-01  rkrishna  IMFSD-1001  Initial
+ *   2019-02-15  rkrishna  IMFSD-1320  Added notification on activation
+ *   2022-06-01  jchen     IMFSD-3055  AWE integration
+ *   2022-09-12  jchen     IMFSD-3102  KK posting on activation
+ *   2023-11-22  mbartlett IMFSD-4201  DocuSign envelope trigger
+ *   2024-02-08  jchen     IMFSD-4380  Audit log writes
+ **********************************************************************/
+
+import ZZ_SCM_APP:Workflow:ContractWorkflow;
+import ZZ_SCM_APP:BudgetIntegration:CommitmentPost;
+import ZZ_SCM_APP:Notifications:NotificationHelper;
+import ZZ_SCM_APP:ESignature:DocuSignAdapter;
+import ZZ_SCM_APP:Utilities:Logger;
+
+Local ZZ_SCM_APP:Utilities:Logger &log;
+Local Record &recHdr;
+Local string &sBU, &sCntrctId, &sStatus, &sPriorStatus, &sApprPath;
+
+&log = create ZZ_SCM_APP:Utilities:Logger("ZZ_SCM_CNTRCT.SavePostChange");
+&log.Info("SavePostChange fired");
+
+&recHdr = GetRecord(Record.ZZ_SCM_CNTRCT);
+&sBU = &recHdr.BUSINESS_UNIT.Value;
+&sCntrctId = &recHdr.ZZ_CONTRACT_ID.Value;
+&sStatus = &recHdr.ZZ_CNTRCT_STATUS.Value;
+&sPriorStatus = &recHdr.GetField(Field.ZZ_CNTRCT_STATUS).PriorValue;
+&sApprPath = &recHdr.ZZ_APPROVAL_PATH.Value;
+
+/* -----------------------------------------------------------
+ * Write audit log for status changes (IMFSD-4380)
+ * ----------------------------------------------------------- */
+If &sStatus <> &sPriorStatus And All(&sPriorStatus) Then
+   Local string &sSeq;
+   SQLExec("SELECT ZZ_SCM_AUDIT_SEQ.NEXTVAL FROM DUAL", &sSeq);
+   
+   SQLExec("INSERT INTO PS_ZZ_SCM_AUDITLOG (ZZ_AUDIT_SEQ, BUSINESS_UNIT, ZZ_CONTRACT_ID, ZZ_AUDIT_ACTION, ZZ_FIELD_NAME, ZZ_OLD_VALUE, ZZ_NEW_VALUE, ZZ_AUDIT_OPRID) VALUES (:1, :2, :3, 'STATUS_CHG', 'ZZ_CNTRCT_STATUS', :4, :5, :6)", &sSeq, &sBU, &sCntrctId, &sPriorStatus, &sStatus, %OperatorId);
+End-If;
+
+/* -----------------------------------------------------------
+ * Workflow submission on Draft → Pending
+ * ----------------------------------------------------------- */
+If &sStatus = "PND" And &sPriorStatus = "DFT" Then
+   Local ZZ_SCM_APP:Workflow:ContractWorkflow &oWF;
+   &oWF = create ZZ_SCM_APP:Workflow:ContractWorkflow(&sBU, &sCntrctId);
+   
+   If &sApprPath = "AWE" Then
+      /* AWE path - submit to Approval Framework (IMFSD-3055) */
+      &oWF.SubmitToAWE(%OperatorId);
+   Else
+      /* Legacy path - route based on amount thresholds */
+      &oWF.SubmitLegacy(%OperatorId);
+   End-If;
+   
+   /* Queue notification for approver(s) */
+   Local ZZ_SCM_APP:Notifications:NotificationHelper &oNotif;
+   &oNotif = create ZZ_SCM_APP:Notifications:NotificationHelper();
+   &oNotif.QueueApprovalNotification(&sBU, &sCntrctId, "APRV");
+End-If;
+
+/* -----------------------------------------------------------
+ * Commitment Control posting on activation (IMFSD-3102)
+ * ----------------------------------------------------------- */
+If &sStatus = "ACT" And &sPriorStatus <> "ACT" Then
+   Local ZZ_SCM_APP:BudgetIntegration:CommitmentPost &oKKPost;
+   &oKKPost = create ZZ_SCM_APP:BudgetIntegration:CommitmentPost();
+   
+   Local boolean &bPosted;
+   Local string &sKKTranId;
+   &bPosted = &oKKPost.PostEncumbrance(&sBU, &sCntrctId, &sKKTranId);
+   
+   If &bPosted Then
+      &recHdr.ZZ_KK_TRAN_ID.Value = &sKKTranId;
+      &recHdr.ZZ_BUDGET_STATUS.Value = "VLD";
+   Else
+      /* Don't fail the save - just flag it for manual intervention */
+      /* KK posting sometimes fails due to GL period not open - IMFSD-3280 */
+      &recHdr.ZZ_BUDGET_STATUS.Value = "ERR";
+      &log.Error("KK posting failed for " | &sCntrctId);
+      
+      Local ZZ_SCM_APP:Notifications:NotificationHelper &notifErr;
+      &notifErr = create ZZ_SCM_APP:Notifications:NotificationHelper();
+      &notifErr.QueueBudgetErrorNotification(&sBU, &sCntrctId);
+   End-If;
+End-If;
+
+/* -----------------------------------------------------------
+ * DocuSign envelope trigger (IMFSD-4201)
+ * Send for signature when going to Pending AND e-sign is required
+ * ----------------------------------------------------------- */
+If &sStatus = "PND" And &recHdr.ZZ_ESIGN_REQD.Value = "Y" Then
+   If None(&recHdr.ZZ_ESIGN_ENVLP_ID.Value) Then
+      Local ZZ_SCM_APP:ESignature:DocuSignAdapter &oDocuSign;
+      &oDocuSign = create ZZ_SCM_APP:ESignature:DocuSignAdapter();
+      
+      Local string &sEnvelopeId;
+      &sEnvelopeId = &oDocuSign.CreateEnvelope(&sBU, &sCntrctId);
+      
+      If All(&sEnvelopeId) Then
+         &recHdr.ZZ_ESIGN_ENVLP_ID.Value = &sEnvelopeId;
+         &recHdr.ZZ_ESIGN_STATUS.Value = "SNT";
+      Else
+         &recHdr.ZZ_ESIGN_STATUS.Value = "ERR";
+         &log.Error("DocuSign envelope creation failed for " | &sCntrctId);
+      End-If;
+   End-If;
+End-If;
+
+/* -----------------------------------------------------------
+ * Expiration notification (IMFSD-1320)
+ * When a contract goes Expired, notify the contract owner
+ * ----------------------------------------------------------- */
+If &sStatus = "EXP" And &sPriorStatus <> "EXP" Then
+   Local ZZ_SCM_APP:Notifications:NotificationHelper &oExpNotif;
+   &oExpNotif = create ZZ_SCM_APP:Notifications:NotificationHelper();
+   &oExpNotif.QueueExpirationNotification(&sBU, &sCntrctId);
+End-If;
+
+/* -----------------------------------------------------------
+ * Reversal of encumbrance on cancellation
+ * ----------------------------------------------------------- */
+If &sStatus = "CAN" And &sPriorStatus = "ACT" Then
+   If All(&recHdr.ZZ_KK_TRAN_ID.Value) Then
+      Local ZZ_SCM_APP:BudgetIntegration:CommitmentPost &oKKRev;
+      &oKKRev = create ZZ_SCM_APP:BudgetIntegration:CommitmentPost();
+      &oKKRev.ReverseEncumbrance(&sBU, &sCntrctId, &recHdr.ZZ_KK_TRAN_ID.Value);
+      &recHdr.ZZ_BUDGET_STATUS.Value = "NA";
+   End-If;
+End-If;
+
+&log.Info("SavePostChange completed");

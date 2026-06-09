@@ -1,0 +1,156 @@
+!***********************************************************************
+!  ZZ_SCM_RPT04.sqr - Amendment History Report
+!  
+!  Displays amendment history for a specific contract or all contracts.
+!  Shows amendment type, amounts, dates, and approval info.
+!
+!  Run control: PS_ZZ_SCM_RUNCTRL
+!    ZZ_CONTRACT_ID = specific contract (blank = all)
+!    BUSINESS_UNIT = required
+!
+!  History:
+!    2021-09-01  J.Chen  IMFSD-2401  Initial (part of multi-line amendments)
+!***********************************************************************
+
+#include 'setenv.sqc'
+#include 'setup01.sqc'   ! Portrait
+
+begin-heading 7
+  print 'Amendment History Report'             (1,1) bold
+  print 'ZZ_SCM_RPT04'                        (1,90)
+  print $ReportDate                            (2,90)
+  
+  if $rc_contract <> ''
+    print 'Contract: '                         (3,1)
+    print $rc_contract                         (3,15)
+  else
+    print 'All Contracts'                      (3,1)
+  end-if
+  
+  print 'Business Unit: '                      (4,1)
+  print $rc_bu4                                (4,20)
+  
+  print '-'                                    (6,1,120) fill
+  print 'Seq'                                  (7,1)  bold
+  print 'Type'                                 (7,6)  bold
+  print 'Status'                               (7,12) bold
+  print 'Prev Amount'                          (7,20) bold
+  print 'New Amount'                           (7,38) bold
+  print 'Delta'                                (7,55) bold
+  print 'Prev End Dt'                          (7,70) bold
+  print 'New End Dt'                           (7,84) bold
+  print 'Requested By'                         (7,97) bold
+  print 'Approved By'                          (7,112) bold
+end-heading
+
+begin-program
+  do Init-Report
+  do Get-Run-Control
+  do Process-Amendments
+end-program
+
+begin-procedure Init-Report
+  move 'ZZ_SCM_RPT04' to $ReportID
+  let $ReportDate = datetostr(datenow(), 'DD-MON-YYYY')
+end-procedure
+
+begin-procedure Get-Run-Control
+begin-select
+RC.BUSINESS_UNIT     &rcbu4
+RC.ZZ_CONTRACT_ID    &rccid
+
+  let $rc_bu4 = rtrim(&rcbu4, ' ')
+  let $rc_contract = rtrim(&rccid, ' ')
+
+FROM PS_ZZ_SCM_RUNCTRL RC
+WHERE RC.OPRID = $prcs_oprid
+  AND RC.RUN_CNTL_ID = $prcs_run_cntl_id
+end-select
+end-procedure
+
+begin-procedure Process-Amendments
+  let $prev_contract = ''
+
+begin-select
+A.ZZ_CONTRACT_ID     &acid
+A.ZZ_AMEND_SEQ       &aseq
+A.ZZ_AMEND_TYPE      &atype
+A.ZZ_AMEND_STATUS    &astat
+A.ZZ_PREV_AMT        &aprev
+A.ZZ_NEW_AMT         &anew
+A.ZZ_PREV_END_DT     &aprevdt
+A.ZZ_NEW_END_DT      &anewdt
+A.ZZ_REQUESTOR_ID    &areq
+A.ZZ_APPROVED_BY     &aappr
+A.ZZ_AMEND_REASON    &areason
+
+  ! Print contract header on change
+  if &acid <> $prev_contract
+    if $prev_contract <> ''
+      print ' '                (+1,1)
+    end-if
+    print 'Contract: '         (+2,1) bold
+    print &acid                (0,15) bold
+    let $prev_contract = &acid
+  end-if
+  
+  ! Decode amendment type
+  evaluate &atype
+    when 'AMT'
+      let $type_desc = 'Amt'
+    when 'TRM'
+      let $type_desc = 'Term'
+    when 'SCP'
+      let $type_desc = 'Scope'
+    when 'OTH'
+      let $type_desc = 'Other'
+    when-other
+      let $type_desc = &atype
+  end-evaluate
+  
+  print &aseq                  (+1,1) edit 999
+  print $type_desc             (0,6)
+  print &astat                 (0,12)
+  
+  if not isnull(&aprev)
+    print &aprev               (0,20) edit 99,999,999.99
+  end-if
+  if not isnull(&anew)
+    print &anew                (0,38) edit 99,999,999.99
+  end-if
+  
+  ! Calculate delta
+  if not isnull(&aprev) and not isnull(&anew)
+    let #delta = &anew - &aprev
+    print #delta               (0,55) edit S99,999,999.99
+  end-if
+  
+  if not isnull(&aprevdt)
+    print &aprevdt             (0,70) edit 'DD-MON-YYYY'
+  end-if
+  if not isnull(&anewdt)
+    print &anewdt              (0,84) edit 'DD-MON-YYYY'
+  end-if
+  
+  print &areq                  (0,97,12)
+  print &aappr                 (0,112,12)
+  
+  ! Print reason on next line if present
+  if rtrim(&areason, ' ') <> ''
+    let $reason_short = substr(&areason, 1, 100)
+    print '  Reason: '         (+1,6)
+    print $reason_short        (0,18)
+  end-if
+
+FROM PS_ZZ_SCM_AMEND A
+WHERE A.BUSINESS_UNIT = $rc_bu4
+  AND ($rc_contract = '' OR A.ZZ_CONTRACT_ID = $rc_contract)
+ORDER BY A.ZZ_CONTRACT_ID, A.ZZ_AMEND_SEQ
+end-select
+end-procedure
+
+#include 'datetime.sqc'
+#include 'number.sqc'
+#include 'stdapi.sqc'
+#include 'prcsapi.sqc'
+#include 'prcsdef.sqc'

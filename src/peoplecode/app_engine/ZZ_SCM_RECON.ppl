@@ -1,0 +1,178 @@
+/**********************************************************************
+ * Application Engine: ZZ_SCM_RECON
+ * Description: Daily Reconciliation / Data Integrity Check
+ * 
+ * Identifies and reports on data integrity issues:
+ *   - Contracts active past their end date (should be expired)
+ *   - Mismatched line totals vs header amounts 
+ *   - Over-consumed contract lines
+ *   - Amendment count mismatches
+ *   - Orphaned workflow records
+ *   - Budget status inconsistencies (IMFSD-3102)
+ *
+ * Does NOT auto-fix most issues - just reports. Exception: it does
+ * auto-expire contracts that are past their end date (IMFSD-2103).
+ *
+ * Run schedule: Nightly at 03:00
+ * Run control: PS_ZZ_SCM_RUNCTRL with ZZ_PROCESS_TYPE = 'RECN'
+ *
+ * App Engine Structure:
+ *   Section: MAIN
+ *     Step 01: INIT     - Read params (PeopleCode)
+ *     Step 02: EXPIRED  - Auto-expire overdue contracts (SQL + PeopleCode)
+ *     Step 03: AMOUNTS  - Check amount mismatches (SQL)
+ *     Step 04: WFCHECK  - Check stale workflows / escalate (PeopleCode)
+ *     Step 05: FIXAMEND - Fix amendment count mismatches (SQL)
+ *     Step 06: SUMMARY  - Log results (PeopleCode)
+ *
+ * History:
+ *   2019-01-10  rkrishna  IMFSD-1250  Initial
+ *   2020-11-15  mbartlett IMFSD-1923  Added vendor risk check (REMOVED IMFSD-4015)
+ *   2022-09-20  jchen     IMFSD-3102  Added KK reconciliation
+ *   2024-04-01  mbartlett IMFSD-4555  Workflow escalation check
+ **********************************************************************/
+
+/* ================================================================
+ * Section: MAIN
+ * Step 01: INIT
+ * Action: PeopleCode
+ * ================================================================ */
+
+import ZZ_SCM_APP:Workflow:ContractWorkflow;
+import ZZ_SCM_APP:Utilities:Logger;
+
+Local ZZ_SCM_APP:Utilities:Logger &logger;
+&logger = create ZZ_SCM_APP:Utilities:Logger("ZZ_SCM_RECON");
+&logger.Info("Reconciliation batch starting");
+
+Local number &nExpired = 0;
+Local number &nAmountIssues = 0;
+Local number &nWFIssues = 0;
+Local number &nAmendFixes = 0;
+
+
+/* ================================================================
+ * Step 02: EXPIRED - Find and auto-expire overdue contracts
+ * Action: SQL + PeopleCode
+ * ================================================================ */
+
+/* Auto-expire: contracts that are active but past their end date */
+/* IMFSD-2103: This was originally a manual process but happened too often */
+SQLExec("UPDATE PS_ZZ_SCM_CNTRCT SET ZZ_CNTRCT_STATUS = 'EXP', LASTUPDDTTM = SYSTIMESTAMP, LASTUPDOPRID = 'ZZ_SCM_RECON' WHERE ZZ_CNTRCT_STATUS = 'ACT' AND ZZ_END_DT < %DateIn(:1) AND ZZ_END_DT IS NOT NULL AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CNTRCT B WHERE B.BUSINESS_UNIT = PS_ZZ_SCM_CNTRCT.BUSINESS_UNIT AND B.ZZ_CONTRACT_ID = PS_ZZ_SCM_CNTRCT.ZZ_CONTRACT_ID AND B.EFFDT <= %DateIn(:2))", %Date, %Date, &nExpired);
+
+&logger.Info("Auto-expired " | String(&nExpired) | " overdue contracts");
+
+CommitWork();
+
+
+/* ================================================================
+ * Step 03: AMOUNTS - Check for amount mismatches
+ * Action: SQL (results logged, not auto-fixed)
+ * 
+ * SQL to find mismatches between header total and line sum:
+ * 
+ * SELECT H.BUSINESS_UNIT, H.ZZ_CONTRACT_ID, 
+ *        H.ZZ_TOTAL_AMT AS HEADER_TOTAL,
+ *        NVL(SUM(L.ZZ_LINE_AMT), 0) AS LINE_TOTAL,
+ *        H.ZZ_TOTAL_AMT - NVL(SUM(L.ZZ_LINE_AMT), 0) AS DIFF
+ * FROM PS_ZZ_SCM_CNTRCT H
+ * LEFT JOIN PS_ZZ_SCM_LINES L 
+ *   ON L.BUSINESS_UNIT = H.BUSINESS_UNIT 
+ *   AND L.ZZ_CONTRACT_ID = H.ZZ_CONTRACT_ID
+ *   AND L.ZZ_LINE_STATUS <> 'DEL'
+ * WHERE H.ZZ_CNTRCT_STATUS = 'ACT'
+ *   AND H.ZZ_CNTRCT_TYPE = 'FXP'
+ *   AND H.EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CNTRCT B
+ *       WHERE B.BUSINESS_UNIT = H.BUSINESS_UNIT
+ *       AND B.ZZ_CONTRACT_ID = H.ZZ_CONTRACT_ID
+ *       AND B.EFFDT <= SYSDATE)
+ * GROUP BY H.BUSINESS_UNIT, H.ZZ_CONTRACT_ID, H.ZZ_TOTAL_AMT
+ * HAVING ABS(H.ZZ_TOTAL_AMT - NVL(SUM(L.ZZ_LINE_AMT), 0)) > 0.01
+ * ================================================================ */
+
+Local SQL &sqlMismatch;
+Local string &sMBU, &sMId;
+Local number &nHdrAmt, &nLineAmt, &nDiff;
+
+&sqlMismatch = CreateSQL("SELECT H.BUSINESS_UNIT, H.ZZ_CONTRACT_ID, H.ZZ_TOTAL_AMT, NVL((SELECT SUM(L.ZZ_LINE_AMT) FROM PS_ZZ_SCM_LINES L WHERE L.BUSINESS_UNIT = H.BUSINESS_UNIT AND L.ZZ_CONTRACT_ID = H.ZZ_CONTRACT_ID AND L.ZZ_LINE_STATUS <> 'DEL'), 0) FROM PS_ZZ_SCM_CNTRCT H WHERE H.ZZ_CNTRCT_STATUS = 'ACT' AND H.ZZ_CNTRCT_TYPE = 'FXP' AND H.EFFDT = (SELECT MAX(B.EFFDT) FROM PS_ZZ_SCM_CNTRCT B WHERE B.BUSINESS_UNIT = H.BUSINESS_UNIT AND B.ZZ_CONTRACT_ID = H.ZZ_CONTRACT_ID AND B.EFFDT <= SYSDATE)");
+
+While &sqlMismatch.Fetch(&sMBU, &sMId, &nHdrAmt, &nLineAmt)
+   &nDiff = Abs(&nHdrAmt - &nLineAmt);
+   If &nDiff > 0.01 Then
+      &nAmountIssues = &nAmountIssues + 1;
+      &logger.Warning("Amount mismatch: " | &sMBU | "/" | &sMId | " header=" | String(&nHdrAmt) | " lines=" | String(&nLineAmt) | " diff=" | String(&nDiff));
+   End-If;
+End-While;
+&sqlMismatch.Close();
+
+
+/* ================================================================
+ * Step 04: WFCHECK - Check for stale workflows and escalate
+ * Action: PeopleCode
+ * IMFSD-4555: Added escalation for contracts pending > 5 business days
+ * ================================================================ */
+
+Local SQL &sqlStaleWF;
+Local string &sWFBU, &sWFId;
+Local date &dtLastAction;
+
+&sqlStaleWF = CreateSQL("SELECT C.BUSINESS_UNIT, C.ZZ_CONTRACT_ID FROM PS_ZZ_SCM_CNTRCT C WHERE C.ZZ_CNTRCT_STATUS = 'PND' AND C.EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = C.BUSINESS_UNIT AND ZZ_CONTRACT_ID = C.ZZ_CONTRACT_ID AND EFFDT <= SYSDATE)");
+
+While &sqlStaleWF.Fetch(&sWFBU, &sWFId)
+   /* Check last workflow action date */
+   SQLExec("SELECT MAX(ZZ_ACTION_DT) FROM PS_ZZ_SCM_WFHST WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID = :2", &sWFBU, &sWFId, &dtLastAction);
+   
+   If All(&dtLastAction) And (%Date - &dtLastAction) > 7 Then
+      &nWFIssues = &nWFIssues + 1;
+      
+      /* Escalate */
+      Local ZZ_SCM_APP:Workflow:ContractWorkflow &oWF;
+      &oWF = create ZZ_SCM_APP:Workflow:ContractWorkflow(&sWFBU, &sWFId);
+      &oWF.Escalate(&sWFId);
+      
+      &logger.Warning("Stale workflow escalated: " | &sWFBU | "/" | &sWFId | " (pending since " | String(&dtLastAction) | ")");
+   End-If;
+End-While;
+&sqlStaleWF.Close();
+
+
+/* ================================================================
+ * Step 05: FIXAMEND - Fix amendment count mismatches
+ * Action: SQL
+ * 
+ * This is an auto-fix because the mismatch is always caused by a
+ * race condition in the component and is safe to correct.
+ * ================================================================ */
+
+SQLExec("UPDATE PS_ZZ_SCM_CNTRCT H SET ZZ_AMENDMENT_CNT = (SELECT COUNT(*) FROM PS_ZZ_SCM_AMEND A WHERE A.BUSINESS_UNIT = H.BUSINESS_UNIT AND A.ZZ_CONTRACT_ID = H.ZZ_CONTRACT_ID AND A.ZZ_AMEND_STATUS IN ('APR', 'PND')) WHERE H.ZZ_CNTRCT_STATUS = 'ACT' AND H.EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CNTRCT B WHERE B.BUSINESS_UNIT = H.BUSINESS_UNIT AND B.ZZ_CONTRACT_ID = H.ZZ_CONTRACT_ID AND B.EFFDT <= SYSDATE) AND H.ZZ_AMENDMENT_CNT <> (SELECT COUNT(*) FROM PS_ZZ_SCM_AMEND A2 WHERE A2.BUSINESS_UNIT = H.BUSINESS_UNIT AND A2.ZZ_CONTRACT_ID = H.ZZ_CONTRACT_ID AND A2.ZZ_AMEND_STATUS IN ('APR', 'PND'))", &nAmendFixes);
+
+If &nAmendFixes > 0 Then
+   &logger.Info("Fixed " | String(&nAmendFixes) | " amendment count mismatches");
+End-If;
+
+CommitWork();
+
+/* DEPRECATED: Vendor risk score recalculation was here (IMFSD-4015 removed)
+ * Left the comment for history. The code was:
+ *   &sqlRisk = CreateSQL("SELECT DISTINCT ...")
+ *   While &sqlRisk.Fetch(...)
+ *     &nScore = calculateVendorRiskScore(...)
+ *     SQLExec("UPDATE PS_ZZ_SCM_CNTRCT SET ZZ_VENDOR_RISK_SCR = ...")
+ *   End-While
+ * Removed because risk scoring moved to a separate third-party tool */
+
+
+/* ================================================================
+ * Step 06: SUMMARY
+ * Action: PeopleCode
+ * ================================================================ */
+
+&logger.Info("===== ZZ_SCM_RECON SUMMARY =====");
+&logger.Info("Auto-expired contracts: " | String(&nExpired));
+&logger.Info("Amount mismatches found: " | String(&nAmountIssues));
+&logger.Info("Stale workflows escalated: " | String(&nWFIssues));
+&logger.Info("Amendment counts fixed: " | String(&nAmendFixes));
+&logger.Info("Process Instance: " | String(%ProcessInstance));
+&logger.Info("================================");
+
+MessageBox(0, "", 0, 0, "ZZ_SCM_RECON complete. Issues: " | String(&nAmountIssues + &nWFIssues) | ", Auto-fixes: " | String(&nExpired + &nAmendFixes));

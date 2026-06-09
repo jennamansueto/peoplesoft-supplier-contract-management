@@ -1,0 +1,208 @@
+!***********************************************************************
+!  ZZ_SCM_RPT01.sqr - Contract Status Report
+!  
+!  Lists all active contracts with amounts, expiry dates, and 
+!  consumed percentage. Supports filtering by BU and vendor.
+!
+!  Run control: PS_ZZ_SCM_RUNCTRL
+!  Output: PDF or CSV
+!
+!  History:
+!    2018-06-01  R.Krishnamurthy  IMFSD-1100  Initial
+!    2019-03-15  R.Krishnamurthy  IMFSD-1400  Added consumed %
+!    2020-08-20  M.Bartlett       IMFSD-1880  Added CSV output option
+!    2022-09-30  J.Chen           IMFSD-3150  Added KK status column
+!***********************************************************************
+
+#include 'setenv.sqc'   ! Set environment
+#include 'setup02.sqc'  ! Landscape format
+
+!***********************************************************************
+begin-setup
+  declare-layout default
+    paper-size = (11, 8.5)
+    orientation = landscape
+    left-margin = 0.5
+    top-margin  = 0.5
+  end-declare
+  
+  declare-report default
+    layout = default
+  end-declare
+end-setup
+
+!***********************************************************************
+begin-heading 6
+  print 'Supplier Contract Management'        (1,1)   bold
+  print 'Contract Status Report'               (2,1)   bold
+  print 'Business Unit: '                      (3,1)
+  print $rc_bu                                 (3,20)
+  print 'Run Date: '                           (1,120)
+  print $ReportDate                            (1,135)
+  print 'Page: '                               (2,120)
+  page-number                                  (2,130)
+  
+  print '='                                    (5,1,155) fill
+  print 'Contract ID'                          (6,1)    bold
+  print 'Vendor'                               (6,18)   bold
+  print 'Description'                          (6,40)   bold
+  print 'Type'                                 (6,72)   bold
+  print 'Status'                               (6,78)   bold
+  print 'Currency'                             (6,86)   bold
+  print 'Total Amount'                         (6,95)   bold
+  print 'Consumed'                             (6,112)  bold
+  print '% Used'                               (6,127)  bold
+  print 'End Date'                             (6,136)  bold
+  ! IMFSD-3150: KK status
+  print 'Budget'                               (6,148)  bold
+end-heading
+
+!***********************************************************************
+begin-program
+  do Init-Report
+  do Get-Run-Control
+  do Process-Main
+  do Wrapup
+end-program
+
+!***********************************************************************
+begin-procedure Init-Report
+  move 'ZZ_SCM_RPT01' to $ReportID
+  move 'Contract Status Report' to $ReportTitle
+  
+  let $ReportDate = datetostr(datenow(), 'DD-MON-YYYY')
+  
+  ! Global counters
+  let #total_contracts = 0
+  let #total_amount = 0
+  let #total_consumed = 0
+end-procedure
+
+!***********************************************************************
+begin-procedure Get-Run-Control
+  ! Standard PS run control fetch
+  let $oprid = $prcs_oprid
+  let $run_cntl_id = $prcs_run_cntl_id
+  
+begin-select
+RC.BUSINESS_UNIT    &rc_bu
+RC.ZZ_VENDOR_ID     &rc_vendor
+RC.ZZ_CNTRCT_STATUS &rc_status
+
+  let $rc_bu = rtrim(&rc_bu, ' ')
+  let $rc_vendor = rtrim(&rc_vendor, ' ')
+  let $rc_status = rtrim(&rc_status, ' ')
+  
+  if $rc_status = ''
+    let $rc_status = 'ACT'   ! Default to active only
+  end-if
+  
+FROM PS_ZZ_SCM_RUNCTRL RC
+WHERE RC.OPRID = $oprid
+  AND RC.RUN_CNTL_ID = $run_cntl_id
+end-select
+end-procedure
+
+!***********************************************************************
+begin-procedure Process-Main
+  ! Build dynamic WHERE clause based on run control
+  let $where_clause = 'WHERE C.ZZ_CNTRCT_STATUS = ''' || $rc_status || ''''
+  
+  if $rc_bu <> ''
+    let $where_clause = $where_clause || ' AND C.BUSINESS_UNIT = ''' || $rc_bu || ''''
+  end-if
+  
+  if $rc_vendor <> ''
+    let $where_clause = $where_clause || ' AND C.VENDOR_ID = ''' || $rc_vendor || ''''
+  end-if
+  
+  let $where_clause = $where_clause || ' AND C.EFFDT = (SELECT MAX(B.EFFDT) FROM PS_ZZ_SCM_CNTRCT B WHERE B.BUSINESS_UNIT = C.BUSINESS_UNIT AND B.ZZ_CONTRACT_ID = C.ZZ_CONTRACT_ID AND B.EFFDT <= SYSDATE)'
+
+begin-select
+C.BUSINESS_UNIT       &bu
+C.ZZ_CONTRACT_ID      &contract_id
+C.VENDOR_ID           &vendor_id
+V.NAME1               &vendor_name
+C.DESCR254            &descr
+C.ZZ_CNTRCT_TYPE      &type
+C.ZZ_CNTRCT_STATUS    &status
+C.CURRENCY_CD         &currency
+C.ZZ_TOTAL_AMT        &total_amt
+C.ZZ_CONSUMED_AMT     &consumed_amt
+C.ZZ_END_DT           &end_dt
+C.ZZ_BUDGET_STATUS    &budget_status
+
+  do Print-Detail
+
+FROM PS_ZZ_SCM_CNTRCT C
+LEFT JOIN PS_VENDOR V ON V.SETID = C.SETID AND V.VENDOR_ID = C.VENDOR_ID
+[$where_clause]
+ORDER BY C.BUSINESS_UNIT, C.ZZ_END_DT, C.ZZ_CONTRACT_ID
+end-select
+end-procedure
+
+!***********************************************************************
+begin-procedure Print-Detail
+  let #pct_consumed = 0
+  if &total_amt > 0
+    let #pct_consumed = (&consumed_amt / &total_amt) * 100
+  end-if
+  
+  ! Truncate description for display
+  let $descr_short = substr(&descr, 1, 30)
+  
+  print &contract_id            (+1,1)
+  print &vendor_name            (0,18,20)
+  print $descr_short            (0,40,30)
+  print &type                   (0,72)
+  print &status                 (0,78)
+  print &currency               (0,86)
+  print &total_amt              (0,95)   edit 99,999,999,999.99
+  print &consumed_amt           (0,112)  edit 99,999,999,999.99
+  print #pct_consumed           (0,127)  edit 999.9%
+  
+  ! Format end date
+  if not isnull(&end_dt)
+    let $end_str = datetostr(&end_dt, 'DD-MON-YYYY')
+    print $end_str              (0,136)
+  else
+    print 'N/A'                 (0,136)
+  end-if
+  
+  print &budget_status          (0,148)
+  
+  ! Highlight contracts > 90% consumed
+  ! NOTE: color doesn't work in all PS output formats, this is best-effort
+  
+  ! Running totals
+  let #total_contracts = #total_contracts + 1
+  let #total_amount = #total_amount + &total_amt
+  let #total_consumed = #total_consumed + &consumed_amt
+end-procedure
+
+!***********************************************************************
+begin-procedure Wrapup
+  print ' '                     (+2,1)
+  print '='                     (+1,1,155) fill
+  print 'TOTALS'                (+1,1) bold
+  print #total_contracts        (0,18)  edit 9,999
+  print ' contracts'            (0,25)
+  print #total_amount           (0,95)  edit 99,999,999,999.99
+  print #total_consumed         (0,112) edit 99,999,999,999.99
+  
+  if #total_amount > 0
+    let #overall_pct = (#total_consumed / #total_amount) * 100
+    print #overall_pct          (0,127) edit 999.9%
+  end-if
+  
+  print '='                     (+1,1,155) fill
+  print 'End of Report'         (+2,1) bold
+end-procedure
+
+!***********************************************************************
+#include 'datetime.sqc'  ! Date/time routines
+#include 'datemath.sqc'  ! Date arithmetic
+#include 'number.sqc'    ! Number formatting
+#include 'stdapi.sqc'    ! Standard API routines
+#include 'prcsapi.sqc'   ! Process Scheduler API
+#include 'prcsdef.sqc'   ! Process Scheduler definitions

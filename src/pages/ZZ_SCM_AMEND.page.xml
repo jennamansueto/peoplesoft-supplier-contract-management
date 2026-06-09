@@ -1,0 +1,87 @@
+<!--
+  Page: ZZ_SCM_AMEND
+  Component: ZZ_SCM_AMEND
+  Description: Amendment Entry Page
+  
+  Used to create and manage amendments to active contracts.
+  
+  Layout:
+  ========================================================================
+  |  Contract Amendment Entry                                            |
+  |----------------------------------------------------------------------|
+  |  Contract: GL001-2024-000123  Status: Active  Vendor: ABC Corp       |
+  |----------------------------------------------------------------------|
+  |  Amendment Seq: 4 (auto-generated)                                   |
+  |  Type: [Amount Change ▼]  Status: [Draft ▼]                        |
+  |  Reason: [_________________________________________________]        |
+  |                                                                      |
+  |  AMOUNT CHANGE SECTION (visible when type = AMT)                     |
+  |  Previous Amount:  $1,250,000.00  (display only)                     |
+  |  New Amount:       [$1,500,000.00]                                   |
+  |  Currency:         USD                                               |
+  |  Rate Type:        [OFFCL ▼]  (visible for cross-currency)          |
+  |  Exchange Rate:    [_____]    (visible for cross-currency)           |
+  |  Base Amount:      [_____]    (visible for cross-currency)           |
+  |                                                                      |
+  |  TERM CHANGE SECTION (visible when type = TRM)                       |
+  |  Previous End Date: 12/31/2025  (display only)                       |
+  |  New End Date:      [__________]                                     |
+  |                                                                      |
+  |  AMENDMENT LINES  (IMFSD-2401)                                       |
+  |  +----+--------+----------------------------+-----------+-----------+|
+  |  | Ln | Action | Description                | Prev Amt  | New Amt   ||
+  |  +----+--------+----------------------------+-----------+-----------+|
+  |  |  1 | Change | Consulting services        | 500,000   | 650,000   ||
+  |  |  2 | Add    | Training services           |     -     | 100,000   ||
+  |  +----+--------+----------------------------+-----------+-----------+|
+  ========================================================================
+  
+  Created: IMFSD-2401 (2021-08) - replacement for old single-record amendment page
+-->
+<Page name="ZZ_SCM_AMEND" type="STANDARD">
+  <Title>Contract Amendment</Title>
+  <PrimaryRecord>ZZ_SCM_AMEND</PrimaryRecord>
+  
+  <GroupBox name="GB_CNTRCT_REF" label="Contract Reference" displayOnly="Y">
+    <Field record="ZZ_SCM_AMEND" name="ZZ_CONTRACT_ID" label="Contract" displayOnly="Y"/>
+    <Field record="ZZ_SCM_AMEND_WRK" name="ZZ_CNTRCT_STATUS_DSP" label="Contract Status" displayOnly="Y"/>
+    <Field record="ZZ_SCM_AMEND_WRK" name="VENDOR_NAME_DSP" label="Vendor" displayOnly="Y"/>
+  </GroupBox>
+  
+  <GroupBox name="GB_AMEND_HDR" label="Amendment Details">
+    <Field record="ZZ_SCM_AMEND" name="ZZ_AMEND_SEQ" label="Sequence" displayOnly="Y"/>
+    <Field record="ZZ_SCM_AMEND" name="ZZ_AMEND_TYPE" type="DROPDOWN" label="Type">
+      <Translate>
+        <Value code="AMT">Amount Change</Value>
+        <Value code="TRM">Term Extension</Value>
+        <Value code="SCP">Scope Change</Value>
+        <Value code="OTH">Other</Value>
+      </Translate>
+    </Field>
+    <Field record="ZZ_SCM_AMEND" name="ZZ_AMEND_STATUS" type="DROPDOWN" label="Status"/>
+    <Field record="ZZ_SCM_AMEND" name="ZZ_AMEND_REASON" type="LONG_EDIT_BOX" label="Reason"/>
+  </GroupBox>
+  
+  <GroupBox name="GB_AMOUNTS" label="Amount Changes" visible="conditional">
+    <Field record="ZZ_SCM_AMEND" name="ZZ_PREV_AMT" label="Previous Amount" displayOnly="Y"/>
+    <Field record="ZZ_SCM_AMEND" name="ZZ_NEW_AMT" label="New Amount"/>
+    <Field record="ZZ_SCM_AMEND" name="CURRENCY_CD" label="Currency"/>
+    <Field record="ZZ_SCM_AMEND" name="ZZ_AMEND_RATE_TYPE" label="Rate Type" visible="conditional"/>
+    <Field record="ZZ_SCM_AMEND" name="ZZ_AMEND_RATE" label="Exchange Rate" visible="conditional"/>
+    <Field record="ZZ_SCM_AMEND" name="ZZ_AMEND_BASE_AMT" label="Base Amount" visible="conditional"/>
+  </GroupBox>
+  
+  <GroupBox name="GB_DATES" label="Term Changes" visible="conditional">
+    <Field record="ZZ_SCM_AMEND" name="ZZ_PREV_END_DT" label="Previous End Date" displayOnly="Y"/>
+    <Field record="ZZ_SCM_AMEND" name="ZZ_NEW_END_DT" label="New End Date"/>
+  </GroupBox>
+  
+  <ScrollArea name="SA_AMDLN" record="ZZ_SCM_AMDLN" level="1" label="Amendment Lines" occurs="10">
+    <Column record="ZZ_SCM_AMDLN" name="ZZ_LINE_NBR" label="Line"/>
+    <Column record="ZZ_SCM_AMDLN" name="ZZ_AMDLN_ACTION" label="Action"/>
+    <Column record="ZZ_SCM_AMDLN" name="DESCR254" label="Description" width="30"/>
+    <Column record="ZZ_SCM_AMDLN" name="ZZ_PREV_LINE_AMT" label="Previous Amt" displayOnly="Y"/>
+    <Column record="ZZ_SCM_AMDLN" name="ZZ_NEW_LINE_AMT" label="New Amt"/>
+    <Column record="ZZ_SCM_AMDLN" name="CURRENCY_CD" label="Curr"/>
+  </ScrollArea>
+</Page>

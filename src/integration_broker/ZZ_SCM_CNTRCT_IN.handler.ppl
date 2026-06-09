@@ -1,0 +1,126 @@
+/**********************************************************************
+ * Integration Broker Service Operation Handler
+ * Service:  ZZ_SCM_CNTRCT_IN (Inbound)
+ * Type:     Synchronous / Request-Response
+ * 
+ * Receives contract creation requests from the upstream procurement
+ * system (Oracle Procurement Cloud / legacy SAP bridge).
+ *
+ * Message format: XML conforming to ZZ_SCM_CNTRCT_MSG schema
+ * Response: Status + contract ID (or error details)
+ *
+ * The upstream system sends basic contract info; we create the 
+ * contract in Draft status and return the generated ID.
+ *
+ * History:
+ *   2018-08-01  rkrishna  IMFSD-1200  Initial
+ *   2021-04-15  jchen     IMFSD-2300  Added line-level data
+ *   2023-06-01  mbartlett IMFSD-3650  Added error response format
+ **********************************************************************/
+
+import ZZ_SCM_APP:Utilities:Logger;
+
+Local ZZ_SCM_APP:Utilities:Logger &log;
+&log = create ZZ_SCM_APP:Utilities:Logger("ZZ_SCM_CNTRCT_IN");
+
+Local Message &msgRequest = %IntBroker.GetMessage();
+Local XmlDoc &xmlReq = &msgRequest.GetXmlDoc();
+Local XmlNode &root = &xmlReq.DocumentElement;
+
+/* Parse incoming contract data */
+Local string &sBU, &sSetId, &sVendorId, &sDescr, &sType, &sCurrency;
+Local number &nAmount;
+
+&sBU = &root.FindNode("BusinessUnit").NodeValue;
+&sSetId = &root.FindNode("SetID").NodeValue;
+&sVendorId = &root.FindNode("VendorID").NodeValue;
+&sDescr = &root.FindNode("Description").NodeValue;
+&sType = &root.FindNode("ContractType").NodeValue;
+&sCurrency = &root.FindNode("CurrencyCode").NodeValue;
+&nAmount = Value(&root.FindNode("TotalAmount").NodeValue);
+
+&log.Info("Inbound contract request: BU=" | &sBU | " Vendor=" | &sVendorId);
+
+/* Validate required fields */
+If None(&sBU) Or None(&sVendorId) Or None(&sType) Or None(&sCurrency) Then
+   Local Message &msgError = CreateMessage(Operation.ZZ_SCM_CNTRCT_IN, %IntBroker_Response);
+   Local XmlDoc &xmlErr = CreateXmlDoc("");
+   Local XmlNode &errRoot = &xmlErr.CreateDocumentElement("ContractResponse");
+   &errRoot.AddElement("Status").NodeValue = "ERROR";
+   &errRoot.AddElement("ErrorCode").NodeValue = "MISSING_REQD";
+   &errRoot.AddElement("ErrorMessage").NodeValue = "Required fields missing: BusinessUnit, VendorID, ContractType, CurrencyCode";
+   &msgError.SetXmlDoc(&xmlErr);
+   Return &msgError;
+End-If;
+
+/* Generate contract ID */
+Local string &sContractId;
+Local number &nSeq;
+SQLExec("SELECT NVL(MAX(TO_NUMBER(SUBSTR(ZZ_CONTRACT_ID, -6))), 0) + 1 FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :1", &sBU, &nSeq);
+&sContractId = &sBU | "-" | String(%Date, "YYYY") | "-" | Right("000000" | String(&nSeq), 6);
+
+/* Get start/end dates if provided */
+Local date &dtStart, &dtEnd;
+Local XmlNode &ndStart = &root.FindNode("StartDate");
+Local XmlNode &ndEnd = &root.FindNode("EndDate");
+
+If All(&ndStart) And All(&ndStart.NodeValue) Then
+   &dtStart = DateValue(&ndStart.NodeValue);
+Else
+   &dtStart = %Date;
+End-If;
+
+If All(&ndEnd) And All(&ndEnd.NodeValue) Then
+   &dtEnd = DateValue(&ndEnd.NodeValue);
+End-If;
+
+/* Insert contract header */
+try
+   SQLExec("INSERT INTO PS_ZZ_SCM_CNTRCT (BUSINESS_UNIT, ZZ_CONTRACT_ID, SETID, VENDOR_ID, DESCR254, ZZ_CNTRCT_STATUS, ZZ_CNTRCT_TYPE, CURRENCY_CD, ZZ_TOTAL_AMT, ZZ_CONSUMED_AMT, ZZ_START_DT, ZZ_END_DT, ZZ_AUTO_RENEW_FLG, ZZ_APPROVAL_PATH, ZZ_AMENDMENT_CNT, EFFDT, EFF_STATUS, LASTUPDDTTM, LASTUPDOPRID, DTTM_CREATED, CREATED_BY) VALUES (:1, :2, :3, :4, :5, 'DFT', :6, :7, :8, 0, %DateIn(:9), %DateIn(:10), 'N', 'LEG', 0, %DateIn(:11), 'A', SYSTIMESTAMP, 'IB_INBOUND', SYSTIMESTAMP, 'IB_INBOUND')", &sBU, &sContractId, &sSetId, &sVendorId, &sDescr, &sType, &sCurrency, &nAmount, &dtStart, &dtEnd, &dtStart);
+   
+   /* Process line items if present */
+   Local XmlNode &ndLines = &root.FindNode("ContractLines");
+   If All(&ndLines) Then
+      Local number &nLineCount = &ndLines.ChildNodeCount;
+      Local integer &i;
+      For &i = 1 To &nLineCount
+         Local XmlNode &ndLine = &ndLines.GetChildNode(&i);
+         Local string &sLineDescr = &ndLine.FindNode("Description").NodeValue;
+         Local string &sLineItem = &ndLine.FindNode("ItemID").NodeValue;
+         Local number &nLineAmt = Value(&ndLine.FindNode("Amount").NodeValue);
+         Local string &sLineCurr = &ndLine.FindNode("Currency").NodeValue;
+         
+         If None(&sLineCurr) Then
+            &sLineCurr = &sCurrency; /* default to header currency */
+         End-If;
+         
+         SQLExec("INSERT INTO PS_ZZ_SCM_LINES (BUSINESS_UNIT, ZZ_CONTRACT_ID, ZZ_LINE_NBR, DESCR254, ITM_ID, ZZ_LINE_AMT, ZZ_CONSUMED_AMT, CURRENCY_CD, ZZ_LINE_STATUS, LASTUPDDTTM, LASTUPDOPRID) VALUES (:1, :2, :3, :4, :5, :6, 0, :7, 'ACT', SYSTIMESTAMP, 'IB_INBOUND')", &sBU, &sContractId, &i, &sLineDescr, &sLineItem, &nLineAmt, &sLineCurr);
+      End-For;
+   End-If;
+   
+   CommitWork();
+   &log.Info("Contract created: " | &sContractId);
+   
+   /* Build success response */
+   Local Message &msgResp = CreateMessage(Operation.ZZ_SCM_CNTRCT_IN, %IntBroker_Response);
+   Local XmlDoc &xmlResp = CreateXmlDoc("");
+   Local XmlNode &respRoot = &xmlResp.CreateDocumentElement("ContractResponse");
+   &respRoot.AddElement("Status").NodeValue = "SUCCESS";
+   &respRoot.AddElement("ContractID").NodeValue = &sContractId;
+   &respRoot.AddElement("ContractStatus").NodeValue = "DFT";
+   &msgResp.SetXmlDoc(&xmlResp);
+   Return &msgResp;
+   
+catch Exception &ex
+   RollbackWork();
+   &log.Error("Contract creation failed: " | &ex.ToString());
+   
+   Local Message &msgFail = CreateMessage(Operation.ZZ_SCM_CNTRCT_IN, %IntBroker_Response);
+   Local XmlDoc &xmlFail = CreateXmlDoc("");
+   Local XmlNode &failRoot = &xmlFail.CreateDocumentElement("ContractResponse");
+   &failRoot.AddElement("Status").NodeValue = "ERROR";
+   &failRoot.AddElement("ErrorCode").NodeValue = "INSERT_FAIL";
+   &failRoot.AddElement("ErrorMessage").NodeValue = &ex.ToString();
+   &msgFail.SetXmlDoc(&xmlFail);
+   Return &msgFail;
+end-try;

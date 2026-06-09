@@ -1,0 +1,158 @@
+!***********************************************************************
+!  ZZ_SCM_RPT03.sqr - Vendor Spend Summary
+!  
+!  Aggregates spend by vendor across all contracts for a given
+!  date range. Shows total contract value, consumed amount,
+!  and number of active contracts per vendor.
+!
+!  Run control: PS_ZZ_SCM_RUNCTRL
+!    ZZ_DATE_FROM / ZZ_DATE_TO = optional date range filter
+!
+!  History:
+!    2019-02-01  R.Krishnamurthy  IMFSD-1300  Initial
+!    2021-11-01  J.Chen           IMFSD-2500  Added release amounts
+!***********************************************************************
+
+#include 'setenv.sqc'
+#include 'setup02.sqc'
+
+begin-heading 5
+  print 'Vendor Spend Summary Report'         (1,1) bold
+  print 'ZZ_SCM_RPT03'                        (1,120)
+  print 'Period: '                             (2,1)
+  print $dt_from_str                           (2,12)
+  print ' to '                                 (2,24)
+  print $dt_to_str                             (2,29)
+  print 'Run Date: '                           (2,100)
+  print $ReportDate                            (2,115)
+  print '='                                    (4,1,140) fill
+  print 'Vendor ID'                            (5,1)  bold
+  print 'Vendor Name'                          (5,14) bold
+  print '# Contracts'                          (5,45) bold
+  print 'Total Value'                          (5,60) bold
+  print 'Consumed'                             (5,80) bold
+  print 'Releases'                             (5,98) bold
+  print '% Utilized'                           (5,115) bold
+end-heading
+
+begin-program
+  do Init-Report
+  do Get-Run-Control
+  do Process-Vendors
+  do Print-Grand-Total
+end-program
+
+begin-procedure Init-Report
+  move 'ZZ_SCM_RPT03' to $ReportID
+  let $ReportDate = datetostr(datenow(), 'DD-MON-YYYY')
+  let #grand_value = 0
+  let #grand_consumed = 0
+  let #grand_releases = 0
+  let #grand_contracts = 0
+end-procedure
+
+begin-procedure Get-Run-Control
+begin-select
+RC.ZZ_DATE_FROM  &rc_from
+RC.ZZ_DATE_TO    &rc_to
+RC.BUSINESS_UNIT &rc_bu3
+
+  if not isnull(&rc_from)
+    let $dt_from_str = datetostr(&rc_from, 'DD-MON-YYYY')
+  else
+    ! default: fiscal year start (Jan 1)
+    let $dt_from_str = '01-JAN-' || datetostr(datenow(), 'YYYY')
+  end-if
+  
+  if not isnull(&rc_to)
+    let $dt_to_str = datetostr(&rc_to, 'DD-MON-YYYY')
+  else
+    let $dt_to_str = datetostr(datenow(), 'DD-MON-YYYY')
+  end-if
+
+FROM PS_ZZ_SCM_RUNCTRL RC
+WHERE RC.OPRID = $prcs_oprid
+  AND RC.RUN_CNTL_ID = $prcs_run_cntl_id
+end-select
+end-procedure
+
+begin-procedure Process-Vendors
+begin-select
+V.VENDOR_ID         &vid
+V.NAME1             &vn
+COUNT(*)            &ncnt
+SUM(C.ZZ_TOTAL_AMT)    &vtotal
+SUM(C.ZZ_CONSUMED_AMT) &vconsumed
+
+  ! Get release totals for this vendor (IMFSD-2500)
+  let #rel_total = 0
+  do Get-Vendor-Releases(&vid)
+  
+  let #pct = 0
+  if &vtotal > 0
+    let #pct = (&vconsumed / &vtotal) * 100
+  end-if
+  
+  print &vid                   (+1,1)
+  print &vn                    (0,14,28)
+  print &ncnt                  (0,45)   edit 999
+  print &vtotal                (0,60)   edit 999,999,999.99
+  print &vconsumed             (0,80)   edit 999,999,999.99
+  print #rel_total             (0,98)   edit 999,999,999.99
+  print #pct                   (0,115)  edit 999.9%
+  
+  let #grand_value = #grand_value + &vtotal
+  let #grand_consumed = #grand_consumed + &vconsumed
+  let #grand_releases = #grand_releases + #rel_total
+  let #grand_contracts = #grand_contracts + &ncnt
+
+FROM PS_ZZ_SCM_CNTRCT C
+  JOIN PS_VENDOR V ON V.SETID = C.SETID AND V.VENDOR_ID = C.VENDOR_ID
+WHERE C.ZZ_CNTRCT_STATUS IN ('ACT', 'EXP', 'CLS')
+  AND C.EFFDT = (SELECT MAX(B.EFFDT) FROM PS_ZZ_SCM_CNTRCT B
+      WHERE B.BUSINESS_UNIT = C.BUSINESS_UNIT
+      AND B.ZZ_CONTRACT_ID = C.ZZ_CONTRACT_ID
+      AND B.EFFDT <= SYSDATE)
+GROUP BY V.VENDOR_ID, V.NAME1
+ORDER BY SUM(C.ZZ_TOTAL_AMT) DESC
+end-select
+end-procedure
+
+begin-procedure Get-Vendor-Releases($vendor_id)
+begin-select
+SUM(R.ZZ_RELEASE_AMT) &ramt
+
+  let #rel_total = &ramt
+
+FROM PS_ZZ_SCM_RELEASE R
+  JOIN PS_ZZ_SCM_CNTRCT C2 ON C2.BUSINESS_UNIT = R.BUSINESS_UNIT 
+    AND C2.ZZ_CONTRACT_ID = R.ZZ_CONTRACT_ID
+WHERE C2.VENDOR_ID = $vendor_id
+  AND R.ZZ_RELEASE_STATUS <> 'CAN'
+  AND C2.EFFDT = (SELECT MAX(B2.EFFDT) FROM PS_ZZ_SCM_CNTRCT B2
+      WHERE B2.BUSINESS_UNIT = C2.BUSINESS_UNIT
+      AND B2.ZZ_CONTRACT_ID = C2.ZZ_CONTRACT_ID
+      AND B2.EFFDT <= SYSDATE)
+end-select
+end-procedure
+
+begin-procedure Print-Grand-Total
+  print ' '                    (+2,1)
+  print '='                    (+1,1,140) fill
+  print 'GRAND TOTAL'          (+1,1) bold
+  print #grand_contracts       (0,45)  edit 9,999
+  print #grand_value           (0,60)  edit 999,999,999.99
+  print #grand_consumed        (0,80)  edit 999,999,999.99
+  print #grand_releases        (0,98)  edit 999,999,999.99
+  
+  if #grand_value > 0
+    let #grand_pct = (#grand_consumed / #grand_value) * 100
+    print #grand_pct           (0,115) edit 999.9%
+  end-if
+end-procedure
+
+#include 'datetime.sqc'
+#include 'number.sqc'
+#include 'stdapi.sqc'
+#include 'prcsapi.sqc'
+#include 'prcsdef.sqc'

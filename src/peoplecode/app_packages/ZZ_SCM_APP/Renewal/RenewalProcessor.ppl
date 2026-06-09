@@ -1,0 +1,200 @@
+/**********************************************************************
+ * Application Package: ZZ_SCM_APP:Renewal
+ * Class:   RenewalProcessor
+ * 
+ * Auto-renewal logic. Generates new contracts from expiring ones
+ * that have the auto-renew flag set.
+ *
+ * Called by:
+ *   - ZZ_SCM_RENEW App Engine (batch - nightly)
+ *   - Online "Renew" button on contract page (manual trigger)
+ *
+ * The renewal creates a new contract row with a new EFFDT,
+ * copies all lines, and links back to the parent via ZZ_PARENT_CNTRCT.
+ *
+ * History:
+ *   2019-07-10  rkrishna  IMFSD-1600  Initial auto-renewal
+ *   2020-02-15  rkrishna  IMFSD-1850  Copy lines on renewal
+ *   2022-04-01  jchen     IMFSD-2950  Multi-currency renewal rates
+ *   2024-03-10  jchen     IMFSD-4520  Eligibility check integration
+ **********************************************************************/
+
+import ZZ_SCM_APP:ContractValidation:Validator;
+import ZZ_SCM_APP:Notifications:NotificationHelper;
+import ZZ_SCM_APP:Utilities:Logger;
+import ZZ_SCM_APP:Utilities:CurrencyConverter;
+
+class RenewalProcessor
+   method RenewalProcessor();
+   method ProcessSingleRenewal(&bu As string, &contractId As string) Returns string;
+   method ProcessBatchRenewals(&daysBeforeExpiry As number) Returns number;
+   method GetRenewalErrors() Returns array of string;
+   
+private
+   instance ZZ_SCM_APP:Utilities:Logger &m_Log;
+   instance array of string &m_Errors;
+   
+   method generateNewContractId(&bu As string) Returns string;
+   method copyContractHeader(&bu As string, &srcId As string, &newId As string, &newStart As date, &newEnd As date) Returns boolean;
+   method copyContractLines(&bu As string, &srcId As string, &newId As string) Returns boolean;
+   method calculateNewDates(&currentEnd As date, &termMonths As number, &newStart As date out, &newEnd As date out);
+end-class;
+
+method RenewalProcessor
+   %This.&m_Log = create ZZ_SCM_APP:Utilities:Logger("RenewalProcessor");
+   %This.&m_Errors = CreateArrayRept("", 0);
+end-method;
+
+method ProcessSingleRenewal
+   /+ &bu as String, &contractId as String +/
+   /+ Returns String +/
+   
+   %This.&m_Log.Info("Processing renewal for " | &bu | "/" | &contractId);
+   
+   /* Check eligibility first (IMFSD-4520) */
+   Local ZZ_SCM_APP:ContractValidation:Validator &oValid;
+   &oValid = create ZZ_SCM_APP:ContractValidation:Validator(&bu, &contractId);
+   
+   If Not &oValid.CheckRenewalEligibility() Then
+      %This.&m_Errors.Push(&contractId | ": Not eligible for renewal");
+      Return "";
+   End-If;
+   
+   /* Get source contract details */
+   Local date &dtEnd;
+   Local number &nTermMths;
+   Local string &sType, &sCurrency;
+   
+   SQLExec("SELECT ZZ_END_DT, ZZ_RENEW_TERM_MTHS, ZZ_CNTRCT_TYPE, CURRENCY_CD FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID = :2 AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :3 AND ZZ_CONTRACT_ID = :4 AND EFFDT <= %DateIn(:5))", &bu, &contractId, &bu, &contractId, %Date, &dtEnd, &nTermMths, &sType, &sCurrency);
+   
+   /* Calculate new period */
+   Local date &dtNewStart, &dtNewEnd;
+   %This.calculateNewDates(&dtEnd, &nTermMths, &dtNewStart, &dtNewEnd);
+   
+   /* Generate new contract ID */
+   Local string &sNewId = %This.generateNewContractId(&bu);
+   
+   /* Create the renewal contract */
+   Local boolean &bCopied;
+   &bCopied = %This.copyContractHeader(&bu, &contractId, &sNewId, &dtNewStart, &dtNewEnd);
+   
+   If Not &bCopied Then
+      %This.&m_Errors.Push(&contractId | ": Failed to copy contract header");
+      Return "";
+   End-If;
+   
+   /* Copy lines */
+   %This.copyContractLines(&bu, &contractId, &sNewId);
+   
+   /* Mark source contract as expired if not already */
+   SQLExec("UPDATE PS_ZZ_SCM_CNTRCT SET ZZ_CNTRCT_STATUS = 'EXP', LASTUPDDTTM = %DateTimeIn(:1), LASTUPDOPRID = 'ZZ_SCM_RENEW' WHERE BUSINESS_UNIT = :2 AND ZZ_CONTRACT_ID = :3 AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :4 AND ZZ_CONTRACT_ID = :5 AND EFFDT <= %DateIn(:6)) AND ZZ_CNTRCT_STATUS = 'ACT'", %DateTime, &bu, &contractId, &bu, &contractId, %Date);
+   
+   /* Queue notification */
+   Local ZZ_SCM_APP:Notifications:NotificationHelper &oNotif;
+   &oNotif = create ZZ_SCM_APP:Notifications:NotificationHelper();
+   &oNotif.QueueRenewalNotification(&bu, &contractId, &sNewId);
+   
+   %This.&m_Log.Info("Renewal complete: " | &contractId | " -> " | &sNewId);
+   Return &sNewId;
+end-method;
+
+method ProcessBatchRenewals
+   /+ &daysBeforeExpiry as Number +/
+   /+ Returns Number +/
+   
+   /* Find all contracts expiring within N days that have auto-renew */
+   Local SQL &sql;
+   Local string &sBU, &sId;
+   Local number &nProcessed = 0;
+   Local number &nSuccess = 0;
+   
+   Local date &dtCutoff;
+   &dtCutoff = AddToDate(%Date, 0, 0, &daysBeforeExpiry);
+   
+   &sql = CreateSQL("SELECT BUSINESS_UNIT, ZZ_CONTRACT_ID FROM PS_ZZ_SCM_CNTRCT WHERE ZZ_AUTO_RENEW_FLG = 'Y' AND ZZ_CNTRCT_STATUS = 'ACT' AND ZZ_END_DT <= %DateIn(:1) AND ZZ_END_DT >= %DateIn(:2) AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CNTRCT B WHERE B.BUSINESS_UNIT = PS_ZZ_SCM_CNTRCT.BUSINESS_UNIT AND B.ZZ_CONTRACT_ID = PS_ZZ_SCM_CNTRCT.ZZ_CONTRACT_ID AND B.EFFDT <= %DateIn(:3))", &dtCutoff, %Date, %Date);
+   
+   While &sql.Fetch(&sBU, &sId)
+      &nProcessed = &nProcessed + 1;
+      
+      Local string &sNewId;
+      &sNewId = %This.ProcessSingleRenewal(&sBU, &sId);
+      
+      If All(&sNewId) Then
+         &nSuccess = &nSuccess + 1;
+      End-If;
+      
+      /* Commit every 10 to avoid long-running transaction lock issues */
+      /* This is a known performance issue - ideally should be configurable */
+      /* IMFSD-3780 recommended every 50 but that caused ORA-01555 in prod */
+      If Mod(&nProcessed, 10) = 0 Then
+         CommitWork();
+      End-If;
+   End-While;
+   &sql.Close();
+   
+   %This.&m_Log.Info("Batch renewal complete: " | String(&nSuccess) | "/" | String(&nProcessed) | " processed successfully");
+   Return &nSuccess;
+end-method;
+
+method GetRenewalErrors
+   /+ Returns Array of String +/
+   Return %This.&m_Errors;
+end-method;
+
+/* --- Private --- */
+
+method generateNewContractId
+   /+ &bu as String +/
+   /+ Returns String +/
+   
+   /* Format: BU prefix + year + sequence */
+   /* e.g., GL001-2024-000123 */
+   Local string &sSeq;
+   Local number &nSeq;
+   
+   SQLExec("SELECT NVL(MAX(TO_NUMBER(SUBSTR(ZZ_CONTRACT_ID, 11))), 0) + 1 FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID LIKE :2 || '-' || TO_CHAR(SYSDATE, 'YYYY') || '-%'", &bu, &bu, &nSeq);
+   
+   /* Fallback if parsing fails (sometimes happens with migrated data) */
+   If &nSeq = 0 Then
+      &nSeq = 1;
+   End-If;
+   
+   &sSeq = &bu | "-" | String(%Date, "YYYY") | "-" | Right("000000" | String(&nSeq), 6);
+   Return &sSeq;
+end-method;
+
+method copyContractHeader
+   /+ &bu as String, &srcId as String, &newId as String, &newStart as Date, &newEnd as Date +/
+   /+ Returns Boolean +/
+   
+   try
+      SQLExec("INSERT INTO PS_ZZ_SCM_CNTRCT (BUSINESS_UNIT, ZZ_CONTRACT_ID, SETID, VENDOR_ID, DESCR254, ZZ_CNTRCT_STATUS, ZZ_CNTRCT_TYPE, CURRENCY_CD, ZZ_TOTAL_AMT, ZZ_CONSUMED_AMT, ZZ_START_DT, ZZ_END_DT, ZZ_ORIG_START_DT, ZZ_AUTO_RENEW_FLG, ZZ_RENEW_TERM_MTHS, ZZ_ESIGN_REQD, ZZ_APPROVAL_PATH, ZZ_PARENT_CNTRCT, ZZ_AMENDMENT_CNT, EFFDT, EFF_STATUS, LASTUPDDTTM, LASTUPDOPRID, DTTM_CREATED, CREATED_BY) SELECT BUSINESS_UNIT, :1, SETID, VENDOR_ID, DESCR254 || ' (Renewal)', 'DFT', ZZ_CNTRCT_TYPE, CURRENCY_CD, ZZ_TOTAL_AMT, 0, %DateIn(:2), %DateIn(:3), ZZ_ORIG_START_DT, ZZ_AUTO_RENEW_FLG, ZZ_RENEW_TERM_MTHS, ZZ_ESIGN_REQD, ZZ_APPROVAL_PATH, :4, 0, %DateIn(:5), 'A', %DateTimeIn(:6), 'ZZ_SCM_RENEW', %DateTimeIn(:7), 'ZZ_SCM_RENEW' FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :8 AND ZZ_CONTRACT_ID = :9 AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :10 AND ZZ_CONTRACT_ID = :11 AND EFFDT <= %DateIn(:12))", &newId, &newStart, &newEnd, &srcId, &newStart, %DateTime, %DateTime, &bu, &srcId, &bu, &srcId, %Date);
+      Return True;
+   catch Exception &ex
+      %This.&m_Log.Error("copyContractHeader failed: " | &ex.ToString());
+      Return False;
+   end-try;
+end-method;
+
+method copyContractLines
+   /+ &bu as String, &srcId as String, &newId as String +/
+   /+ Returns Boolean +/
+   
+   try
+      SQLExec("INSERT INTO PS_ZZ_SCM_LINES (BUSINESS_UNIT, ZZ_CONTRACT_ID, ZZ_LINE_NBR, DESCR, DESCR254, ITM_ID, ITM_ID_VNDR, CATEGORY_ID, ZZ_LINE_AMT, ZZ_CONSUMED_AMT, UNIT_OF_MEASURE, QTY, PRICE, CURRENCY_CD, ZZ_LINE_STATUS, TAX_CD, BUSINESS_UNIT_GL, ACCOUNT, DEPTID, FUND_CODE, PROGRAM_CODE, ZZ_KK_AMOUNT, LASTUPDDTTM, LASTUPDOPRID) SELECT BUSINESS_UNIT, :1, ZZ_LINE_NBR, DESCR, DESCR254, ITM_ID, ITM_ID_VNDR, CATEGORY_ID, ZZ_LINE_AMT, 0, UNIT_OF_MEASURE, QTY, PRICE, CURRENCY_CD, 'ACT', TAX_CD, BUSINESS_UNIT_GL, ACCOUNT, DEPTID, FUND_CODE, PROGRAM_CODE, 0, %DateTimeIn(:2), 'ZZ_SCM_RENEW' FROM PS_ZZ_SCM_LINES WHERE BUSINESS_UNIT = :3 AND ZZ_CONTRACT_ID = :4 AND ZZ_LINE_STATUS = 'ACT'", &newId, %DateTime, &bu, &srcId);
+      Return True;
+   catch Exception &ex
+      %This.&m_Log.Error("copyContractLines failed: " | &ex.ToString());
+      Return False;
+   end-try;
+end-method;
+
+method calculateNewDates
+   /+ &currentEnd as Date, &termMonths as Number, &newStart as Date out, &newEnd as Date out +/
+   
+   /* New contract starts day after current ends */
+   &newStart = AddToDate(&currentEnd, 0, 0, 1);
+   &newEnd = AddToDate(&newStart, 0, &termMonths, 0);
+   /* Subtract 1 day so periods don't overlap */
+   &newEnd = AddToDate(&newEnd, 0, 0, -1);
+end-method;

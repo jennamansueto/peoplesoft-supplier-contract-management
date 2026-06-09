@@ -1,0 +1,304 @@
+/**********************************************************************
+ * Application Package: ZZ_SCM_APP:ContractValidation
+ * Class:   Validator
+ * 
+ * Centralized validation logic for contract operations.
+ * 
+ * NOTE: This class was created in IMFSD-3501 to consolidate validation
+ * that was previously scattered across component PeopleCode. Not all
+ * inline validation has been migrated yet - some remains in SavePreChange.
+ * TODO: Complete migration of all validation to this class (IMFSD-4650)
+ *
+ * History:
+ *   2023-04-05  mbartlett  IMFSD-3501  Initial creation
+ *   2023-08-14  mbartlett  IMFSD-3890  Amendment validation methods
+ *   2024-01-15  jchen      IMFSD-4401  Batch validation method
+ *   2024-03-10  jchen      IMFSD-4520  Renewal eligibility check
+ **********************************************************************/
+
+class Validator
+   method Validator(&bu As string, &contractId As string);
+   method ValidateHeaderForSave(&recHeader As Record) Returns boolean;
+   method ValidateAmendment(&recAmend As Record) Returns boolean;
+   method ValidateMultiCurrencyAmendment(&recAmend As Record, &recHeader As Record) Returns boolean;
+   method CheckRenewalEligibility() Returns boolean;
+   method ValidateRelease(&recRelease As Record) Returns boolean;
+   method RunBatchValidation() Returns number;
+   
+private
+   instance string &m_BU;
+   instance string &m_ContractId;
+   instance array of string &m_Errors;
+   
+   method addError(&msg As string);
+   method getContractStatus() Returns string;
+   method isAmountThresholdValid(&amt As number, &currency As string) Returns boolean;
+   /* DEPRECATED: was part of vendor risk scoring - IMFSD-4015 removed */
+   /* method calculateRiskScore() Returns number; */
+end-class;
+
+method Validator
+   /+ &bu as String, &contractId as String +/
+   
+   %This.&m_BU = &bu;
+   %This.&m_ContractId = &contractId;
+   %This.&m_Errors = CreateArrayRept("", 0);
+end-method;
+
+method ValidateHeaderForSave
+   /+ &recHeader as Record +/
+   /+ Returns Boolean +/
+   
+   Local boolean &bResult = True;
+   Local string &sStatus = &recHeader.ZZ_CNTRCT_STATUS.Value;
+   Local string &sType = &recHeader.ZZ_CNTRCT_TYPE.Value;
+   
+   /* Vendor must exist and be active */
+   Local string &sVndrStatus;
+   SQLExec("SELECT VENDOR_STATUS FROM PS_VENDOR WHERE SETID = :1 AND VENDOR_ID = :2", &recHeader.SETID.Value, &recHeader.VENDOR_ID.Value, &sVndrStatus);
+   
+   If None(&sVndrStatus) Then
+      %This.addError("Vendor " | &recHeader.VENDOR_ID.Value | " not found in SetID " | &recHeader.SETID.Value);
+      &bResult = False;
+   Else
+      If &sVndrStatus <> "A" Then
+         /* Allow save in draft but block submission */
+         If &sStatus = "PND" Then
+            %This.addError("Vendor is not active. Cannot submit for approval.");
+            &bResult = False;
+         End-If;
+      End-If;
+   End-If;
+   
+   /* Business unit validation */
+   Local string &sBUStatus;
+   SQLExec("SELECT EFF_STATUS FROM PS_BUS_UNIT_TBL_FS WHERE BUSINESS_UNIT = :1 AND EFFDT = (SELECT MAX(EFFDT) FROM PS_BUS_UNIT_TBL_FS WHERE BUSINESS_UNIT = :2 AND EFFDT <= %DateIn(:3))", %This.&m_BU, %This.&m_BU, %Date, &sBUStatus);
+   
+   If &sBUStatus <> "A" Then
+      %This.addError("Business unit " | %This.&m_BU | " is not active.");
+      &bResult = False;
+   End-If;
+   
+   /* Currency must be valid */
+   Local string &sCurrCheck;
+   SQLExec("SELECT CURRENCY_CD FROM PS_CURRENCY_CD_TBL WHERE CURRENCY_CD = :1", &recHeader.CURRENCY_CD.Value, &sCurrCheck);
+   If None(&sCurrCheck) Then
+      %This.addError("Invalid currency code: " | &recHeader.CURRENCY_CD.Value);
+      &bResult = False;
+   End-If;
+   
+   /* Check amendment count consistency */
+   Local number &nActualAmendCnt;
+   SQLExec("SELECT COUNT(*) FROM PS_ZZ_SCM_AMEND WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID = :2 AND ZZ_AMEND_STATUS IN ('APR', 'PND')", %This.&m_BU, %This.&m_ContractId, &nActualAmendCnt);
+   
+   /* Just log a warning, don't block - this is a known data integrity issue IMFSD-3780 */
+   If &nActualAmendCnt <> &recHeader.ZZ_AMENDMENT_CNT.Value Then
+      /* race condition: amendment count can get out of sync if two users amend simultaneously */
+      /* the recon job (ZZ_SCM_RECON) fixes these nightly */
+   End-If;
+   
+   Return &bResult;
+end-method;
+
+method ValidateAmendment
+   /+ &recAmend as Record +/
+   /+ Returns Boolean +/
+   
+   Local boolean &bValid = True;
+   Local string &sAmendType = &recAmend.ZZ_AMEND_TYPE.Value;
+   
+   /* Contract must be active to amend */
+   Local string &sCurrStatus = %This.getContractStatus();
+   If &sCurrStatus <> "ACT" Then
+      %This.addError("Contract must be active to create amendments. Current status: " | &sCurrStatus);
+      Return False;
+   End-If;
+   
+   /* Amount change amendments must have different amounts */
+   If &sAmendType = "AMT" Then
+      If &recAmend.ZZ_PREV_AMT.Value = &recAmend.ZZ_NEW_AMT.Value Then
+         %This.addError("Amount amendment must change the contract value.");
+         &bValid = False;
+      End-If;
+   End-If;
+   
+   /* Term change amendments must have different dates */
+   If &sAmendType = "TRM" Then
+      If &recAmend.ZZ_PREV_END_DT.Value = &recAmend.ZZ_NEW_END_DT.Value Then
+         %This.addError("Term amendment must change the end date.");
+         &bValid = False;
+      End-If;
+      /* New end date can't be in the past */
+      If &recAmend.ZZ_NEW_END_DT.Value < %Date Then
+         %This.addError("New end date cannot be in the past.");
+         &bValid = False;
+      End-If;
+   End-If;
+   
+   /* Reason is required for all amendments */
+   If None(&recAmend.ZZ_AMEND_REASON.Value) Then
+      %This.addError("Amendment reason is required.");
+      &bValid = False;
+   End-If;
+   
+   Return &bValid;
+end-method;
+
+method ValidateMultiCurrencyAmendment
+   /+ &recAmend as Record, &recHeader as Record +/
+   /+ Returns Boolean +/
+   
+   /* IMFSD-3890: Multi-currency amendment validation
+    * When amendment currency differs from contract currency,
+    * we need to validate the exchange rate and base amount.
+    * This logic is also partially in SavePreChange - known duplication.
+    * The version here is considered authoritative. */
+   
+   Local boolean &bValid = True;
+   Local string &sAmendCurr = &recAmend.CURRENCY_CD.Value;
+   Local string &sContractCurr = &recHeader.CURRENCY_CD.Value;
+   
+   If &sAmendCurr <> &sContractCurr Then
+      /* Rate type is required for cross-currency */
+      If None(&recAmend.ZZ_AMEND_RATE_TYPE.Value) Then
+         %This.addError("Rate type required for cross-currency amendments.");
+         &bValid = False;
+      End-If;
+      
+      /* Rate must be positive */
+      If &recAmend.ZZ_AMEND_RATE.Value <= 0 Then
+         %This.addError("Exchange rate must be greater than zero.");
+         &bValid = False;
+      End-If;
+      
+      /* Base amount should approximately equal converted amount */
+      /* Using 2% tolerance because rates fluctuate between entry and save */
+      Local number &nExpectedBase = &recAmend.ZZ_NEW_AMT.Value * &recAmend.ZZ_AMEND_RATE.Value;
+      Local number &nActualBase = &recAmend.ZZ_AMEND_BASE_AMT.Value;
+      Local number &nTolerance = &nExpectedBase * 0.02;
+      
+      If Abs(&nExpectedBase - &nActualBase) > &nTolerance Then
+         %This.addError("Base amount does not match converted amount within tolerance. Expected ~" | String(&nExpectedBase) | ", got " | String(&nActualBase));
+         &bValid = False;
+      End-If;
+   End-If;
+   
+   Return &bValid;
+end-method;
+
+method CheckRenewalEligibility
+   /+ Returns Boolean +/
+   
+   /* IMFSD-4520: Check if contract is eligible for renewal */
+   Local string &sStatus, &sAutoRenew, &sType;
+   Local date &dtEnd;
+   Local number &nTermMths;
+   
+   SQLExec("SELECT ZZ_CNTRCT_STATUS, ZZ_AUTO_RENEW_FLG, ZZ_END_DT, ZZ_RENEW_TERM_MTHS, ZZ_CNTRCT_TYPE FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID = :2 AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :3 AND ZZ_CONTRACT_ID = :4 AND EFFDT <= %DateIn(:5))", %This.&m_BU, %This.&m_ContractId, %This.&m_BU, %This.&m_ContractId, %Date, &sStatus, &sAutoRenew, &dtEnd, &nTermMths, &sType);
+   
+   /* Must be active or expiring soon */
+   If &sStatus <> "ACT" And &sStatus <> "EXP" Then
+      %This.addError("Contract must be active or expired for renewal.");
+      Return False;
+   End-If;
+   
+   /* Must have auto-renew flag OR manual renewal allowed */
+   /* Note: manual renewal always allowed for MSTR type - business rule per IMFSD-4520 */
+   If &sType <> "MSTR" And &sAutoRenew <> "Y" Then
+      %This.addError("Contract is not flagged for auto-renewal and is not a master agreement.");
+      Return False;
+   End-If;
+   
+   /* Must have end date */
+   If None(&dtEnd) Then
+      %This.addError("Contract has no end date - cannot determine renewal period.");
+      Return False;
+   End-If;
+   
+   Return True;
+end-method;
+
+method ValidateRelease
+   /+ &recRelease as Record +/
+   /+ Returns Boolean +/
+   
+   /* Basic release validation - see also ZZ_SCM_RELEASE.SavePreChange
+    * which has its own copy of some of these checks */
+   
+   Local boolean &bValid = True;
+   
+   If &recRelease.ZZ_RELEASE_AMT.Value <= 0 Then
+      %This.addError("Release amount must be positive.");
+      &bValid = False;
+   End-If;
+   
+   If None(&recRelease.ZZ_RELEASE_DT.Value) Then
+      %This.addError("Release date is required.");
+      &bValid = False;
+   End-If;
+   
+   Return &bValid;
+end-method;
+
+method RunBatchValidation
+   /+ Returns Number +/
+   
+   /* IMFSD-4401: Batch validation of all active contracts
+    * Called by ZZ_SCM_VALID App Engine nightly
+    * Returns count of contracts with issues */
+   
+   Local number &nIssueCount = 0;
+   Local SQL &sql;
+   Local string &sBU, &sId, &sStatus;
+   Local number &nTotal, &nConsumed;
+   Local date &dtEnd;
+   
+   &sql = CreateSQL("SELECT BUSINESS_UNIT, ZZ_CONTRACT_ID, ZZ_CNTRCT_STATUS, ZZ_TOTAL_AMT, ZZ_CONSUMED_AMT, ZZ_END_DT FROM PS_ZZ_SCM_CNTRCT WHERE ZZ_CNTRCT_STATUS = 'ACT' AND EFFDT = (SELECT MAX(B.EFFDT) FROM PS_ZZ_SCM_CNTRCT B WHERE B.BUSINESS_UNIT = PS_ZZ_SCM_CNTRCT.BUSINESS_UNIT AND B.ZZ_CONTRACT_ID = PS_ZZ_SCM_CNTRCT.ZZ_CONTRACT_ID AND B.EFFDT <= %DateIn(:1))", %Date);
+   
+   While &sql.Fetch(&sBU, &sId, &sStatus, &nTotal, &nConsumed, &dtEnd)
+      Local boolean &bHasIssue = False;
+      
+      /* Check: active but past end date */
+      If All(&dtEnd) And &dtEnd < %Date Then
+         &bHasIssue = True;
+         /* Log issue - should have been expired */
+      End-If;
+      
+      /* Check: consumed exceeds total without over-release config */
+      If &nTotal > 0 And &nConsumed > &nTotal * 1.1 Then
+         /* 10% over is the threshold for flagging */
+         &bHasIssue = True;
+      End-If;
+      
+      If &bHasIssue Then
+         &nIssueCount = &nIssueCount + 1;
+      End-If;
+   End-While;
+   
+   &sql.Close();
+   Return &nIssueCount;
+end-method;
+
+/* --- Private methods --- */
+
+method addError
+   /+ &msg as String +/
+   %This.&m_Errors.Push(&msg);
+   /* Also write to message log for user feedback */
+   MessageBox(0, "", 20100, 90, "Validation: " | &msg);
+end-method;
+
+method getContractStatus
+   /+ Returns String +/
+   Local string &sStatus;
+   SQLExec("SELECT ZZ_CNTRCT_STATUS FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID = :2 AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :3 AND ZZ_CONTRACT_ID = :4 AND EFFDT <= %DateIn(:5))", %This.&m_BU, %This.&m_ContractId, %This.&m_BU, %This.&m_ContractId, %Date, &sStatus);
+   Return &sStatus;
+end-method;
+
+method isAmountThresholdValid
+   /+ &amt as Number, &currency as String +/
+   /+ Returns Boolean +/
+   /* Placeholder - was going to be used for risk-based validation */
+   /* Never fully implemented. See IMFSD-4015 */
+   Return True;
+end-method;

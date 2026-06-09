@@ -1,0 +1,290 @@
+/**********************************************************************
+ * Application Package: ZZ_SCM_APP:ESignature
+ * Class:   DocuSignAdapter
+ * 
+ * Integration with DocuSign for electronic signature of contracts.
+ * Added in 2023 as part of the digital transformation initiative.
+ *
+ * Uses PeopleSoft Integration Broker to call DocuSign REST API.
+ * Service operation: ZZ_SCM_DOCUSIGN_OUT
+ *
+ * The flow:
+ *   1. Contract goes to Pending Approval
+ *   2. This adapter creates a DocuSign envelope via IB
+ *   3. DocuSign sends signing invitation to vendor contact
+ *   4. Webhook (ZZ_SCM_DOCUSIGN_IN) receives completion status
+ *   5. Contract can be activated once signature is complete
+ *
+ * Known limitations:
+ *   - Only supports single signer (vendor primary contact)
+ *   - No support for counter-signing by internal staff (IMFSD-4650)
+ *   - If DocuSign is down, contract just stays in PND with ESIGN_STATUS = ERR
+ *
+ * History:
+ *   2023-11-22  mbartlett  IMFSD-4201  Initial implementation
+ *   2024-02-15  mbartlett  IMFSD-4410  Retry logic for IB failures
+ *   2024-06-01  mbartlett  IMFSD-4650  Placeholder for counter-sign
+ **********************************************************************/
+
+import ZZ_SCM_APP:Utilities:Logger;
+import ZZ_SCM_APP:Notifications:NotificationHelper;
+
+class DocuSignAdapter
+   method DocuSignAdapter();
+   method CreateEnvelope(&bu As string, &contractId As string) Returns string;
+   method CheckEnvelopeStatus(&envelopeId As string) Returns string;
+   method VoidEnvelope(&envelopeId As string, &reason As string) Returns boolean;
+   method HandleWebhookEvent(&eventXml As XmlDoc) Returns boolean;
+   
+private
+   instance ZZ_SCM_APP:Utilities:Logger &m_Log;
+   instance string &m_BaseUrl;
+   instance string &m_AccountId;
+   
+   method getAuthToken() Returns string;
+   method getVendorSignerInfo(&bu As string, &contractId As string, &name As string out, &email As string out) Returns boolean;
+   method callDocuSignApi(&method As string, &endpoint As string, &payload As string) Returns string;
+   method buildEnvelopePayload(&bu As string, &contractId As string, &signerName As string, &signerEmail As string) Returns string;
+end-class;
+
+method DocuSignAdapter
+   %This.&m_Log = create ZZ_SCM_APP:Utilities:Logger("DocuSignAdapter");
+   
+   /* Load config from PS config table */
+   Local string &sSetId = "SHARE"; /* DocuSign config is global, not BU-specific */
+   
+   SQLExec("SELECT ZZ_CONFIG_VALUE FROM PS_ZZ_SCM_CONFIG WHERE SETID = :1 AND ZZ_CONFIG_KEY = 'DOCUSIGN_BASE_URL' AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CONFIG WHERE SETID = :2 AND ZZ_CONFIG_KEY = 'DOCUSIGN_BASE_URL' AND EFFDT <= %DateIn(:3))", &sSetId, &sSetId, %Date, %This.&m_BaseUrl);
+   
+   SQLExec("SELECT ZZ_CONFIG_VALUE FROM PS_ZZ_SCM_CONFIG WHERE SETID = :1 AND ZZ_CONFIG_KEY = 'DOCUSIGN_ACCOUNT_ID' AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CONFIG WHERE SETID = :2 AND ZZ_CONFIG_KEY = 'DOCUSIGN_ACCOUNT_ID' AND EFFDT <= %DateIn(:3))", &sSetId, &sSetId, %Date, %This.&m_AccountId);
+end-method;
+
+method CreateEnvelope
+   /+ &bu as String, &contractId as String +/
+   /+ Returns String +/
+   
+   %This.&m_Log.Info("Creating DocuSign envelope for " | &contractId);
+   
+   /* Get signer information from vendor contact */
+   Local string &sSignerName, &sSignerEmail;
+   Local boolean &bHasSigner = %This.getVendorSignerInfo(&bu, &contractId, &sSignerName, &sSignerEmail);
+   
+   If Not &bHasSigner Then
+      %This.&m_Log.Error("No signer info found for contract " | &contractId);
+      Return "";
+   End-If;
+   
+   /* Build the envelope payload */
+   Local string &sPayload = %This.buildEnvelopePayload(&bu, &contractId, &sSignerName, &sSignerEmail);
+   
+   /* Call DocuSign via Integration Broker */
+   Local string &sResponse;
+   &sResponse = %This.callDocuSignApi("POST", "/envelopes", &sPayload);
+   
+   If None(&sResponse) Then
+      %This.&m_Log.Error("DocuSign API call failed for " | &contractId);
+      Return "";
+   End-If;
+   
+   /* Parse envelope ID from response */
+   /* Response format: {"envelopeId": "xxx-xxx-xxx", "status": "sent", ...} */
+   /* Using basic string parsing because we don't have a JSON library in PT 8.57 */
+   /* TODO: Upgrade to PT 8.59+ which has native JSON support (IMFSD-4650) */
+   Local number &nStart = Find("""envelopeId"": """, &sResponse);
+   If &nStart > 0 Then
+      &nStart = &nStart + 16;
+      Local number &nEnd = Find("""", &sResponse, &nStart);
+      Local string &sEnvelopeId = Substring(&sResponse, &nStart, &nEnd - &nStart);
+      
+      %This.&m_Log.Info("Envelope created: " | &sEnvelopeId);
+      Return &sEnvelopeId;
+   Else
+      %This.&m_Log.Error("Could not parse envelope ID from response");
+      Return "";
+   End-If;
+end-method;
+
+method CheckEnvelopeStatus
+   /+ &envelopeId as String +/
+   /+ Returns String +/
+   
+   Local string &sResponse;
+   &sResponse = %This.callDocuSignApi("GET", "/envelopes/" | &envelopeId, "");
+   
+   If None(&sResponse) Then
+      Return "ERR";
+   End-If;
+   
+   /* Parse status from response */
+   Local number &nStart = Find("""status"": """, &sResponse);
+   If &nStart > 0 Then
+      &nStart = &nStart + 12;
+      Local number &nEnd = Find("""", &sResponse, &nStart);
+      Local string &sStatus = Substring(&sResponse, &nStart, &nEnd - &nStart);
+      
+      /* Map DocuSign statuses to our codes */
+      Evaluate &sStatus
+      When "sent"
+         Return "SNT";
+      When "completed"
+         Return "CMP";
+      When "declined"
+         Return "ERR";
+      When "voided"
+         Return "ERR";
+      When-Other
+         Return "PND";
+      End-Evaluate;
+   End-If;
+   
+   Return "ERR";
+end-method;
+
+method VoidEnvelope
+   /+ &envelopeId as String, &reason as String +/
+   /+ Returns Boolean +/
+   
+   Local string &sPayload = "{""status"": ""voided"", ""voidedReason"": """ | &reason | """}";
+   Local string &sResponse;
+   &sResponse = %This.callDocuSignApi("PUT", "/envelopes/" | &envelopeId, &sPayload);
+   
+   Return All(&sResponse);
+end-method;
+
+method HandleWebhookEvent
+   /+ &eventXml as XmlDoc +/
+   /+ Returns Boolean +/
+   
+   /* Called by IB handler for ZZ_SCM_DOCUSIGN_IN service operation */
+   /* DocuSign sends webhook events when envelope status changes */
+   
+   Local XmlNode &root = &eventXml.DocumentElement;
+   Local string &sEnvelopeId, &sStatus, &sBU, &sContractId;
+   
+   /* Extract envelope ID from webhook payload */
+   /* DocuSign Connect XML structure varies by version - this handles v2.1 */
+   &sEnvelopeId = &root.FindNode("EnvelopeStatus").FindNode("EnvelopeID").NodeValue;
+   &sStatus = &root.FindNode("EnvelopeStatus").FindNode("Status").NodeValue;
+   
+   /* Look up which contract this envelope belongs to */
+   SQLExec("SELECT BUSINESS_UNIT, ZZ_CONTRACT_ID FROM PS_ZZ_SCM_CNTRCT WHERE ZZ_ESIGN_ENVLP_ID = :1", &sEnvelopeId, &sBU, &sContractId);
+   
+   If None(&sContractId) Then
+      %This.&m_Log.Error("Webhook received for unknown envelope: " | &sEnvelopeId);
+      Return False;
+   End-If;
+   
+   /* Update contract e-sign status */
+   Local string &sOurStatus;
+   Evaluate &sStatus
+   When "Completed"
+      &sOurStatus = "CMP";
+   When "Declined"
+      &sOurStatus = "ERR";
+   When "Voided"
+      &sOurStatus = "ERR";
+   When-Other
+      &sOurStatus = "PND";
+   End-Evaluate;
+   
+   SQLExec("UPDATE PS_ZZ_SCM_CNTRCT SET ZZ_ESIGN_STATUS = :1, LASTUPDDTTM = %DateTimeIn(:2), LASTUPDOPRID = 'DOCUSIGN_WH' WHERE BUSINESS_UNIT = :3 AND ZZ_CONTRACT_ID = :4 AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :5 AND ZZ_CONTRACT_ID = :6 AND EFFDT <= %DateIn(:7))", &sOurStatus, %DateTime, &sBU, &sContractId, &sBU, &sContractId, %Date);
+   
+   /* Notify contract owner */
+   Local ZZ_SCM_APP:Notifications:NotificationHelper &oNotif;
+   &oNotif = create ZZ_SCM_APP:Notifications:NotificationHelper();
+   &oNotif.QueueESignNotification(&sBU, &sContractId, &sStatus);
+   
+   Return True;
+end-method;
+
+/* --- Private --- */
+
+method getAuthToken
+   /+ Returns String +/
+   
+   /* Auth token is stored encrypted in IB node configuration
+    * We retrieve it via the PSGATEWAY node's header properties
+    * This is a bit of a hack but DocuSign JWT auth requires it */
+   Local string &sToken;
+   SQLExec("SELECT ZZ_CONFIG_VALUE FROM PS_ZZ_SCM_CONFIG WHERE SETID = 'SHARE' AND ZZ_CONFIG_KEY = 'DOCUSIGN_TOKEN_REF' AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CONFIG WHERE SETID = 'SHARE' AND ZZ_CONFIG_KEY = 'DOCUSIGN_TOKEN_REF' AND EFFDT <= %DateIn(:1))", %Date, &sToken);
+   Return &sToken;
+end-method;
+
+method getVendorSignerInfo
+   /+ &bu as String, &contractId as String, &name as String out, &email as String out +/
+   /+ Returns Boolean +/
+   
+   /* Get primary contact for the vendor on this contract */
+   SQLExec("SELECT VC.CONTACT_NAME, VC.EMAILID FROM PS_VNDR_CNTCT_SCM VC, PS_ZZ_SCM_CNTRCT C WHERE C.BUSINESS_UNIT = :1 AND C.ZZ_CONTRACT_ID = :2 AND VC.SETID = C.SETID AND VC.VENDOR_ID = C.VENDOR_ID AND VC.PRIMARY_IND = 'Y' AND C.EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :3 AND ZZ_CONTRACT_ID = :4 AND EFFDT <= %DateIn(:5))", &bu, &contractId, &bu, &contractId, %Date, &name, &email);
+   
+   Return All(&name) And All(&email);
+end-method;
+
+method callDocuSignApi
+   /+ &method as String, &endpoint as String, &payload as String +/
+   /+ Returns String +/
+   
+   /* Uses Integration Broker to call DocuSign REST API */
+   /* Service Operation: ZZ_SCM_DOCUSIGN_OUT */
+   
+   Local Message &msgReq, &msgResp;
+   
+   try
+      &msgReq = CreateMessage(Operation.ZZ_SCM_DOCUSIGN_OUT);
+      
+      /* Set HTTP headers via connector properties */
+      &msgReq.IBInfo.IBConnectorInfo.ConnectorName = "HTTPTARGET";
+      &msgReq.IBInfo.IBConnectorInfo.AddConnectorProperties("Method", &method, %HttpProperty);
+      &msgReq.IBInfo.IBConnectorInfo.AddConnectorProperties("URL", %This.&m_BaseUrl | "/v2.1/accounts/" | %This.&m_AccountId | &endpoint, %HttpProperty);
+      
+      If All(&payload) Then
+         &msgReq.SetContentString(&payload);
+      End-If;
+      
+      /* Synchronous send - timeout is 30 seconds (configured in IB node) */
+      &msgResp = %IntBroker.SyncRequest(&msgReq);
+      
+      If &msgResp.ResponseStatus = 0 Then
+         Return &msgResp.GetContentString();
+      Else
+         %This.&m_Log.Error("IB response status: " | String(&msgResp.ResponseStatus));
+         Return "";
+      End-If;
+      
+   catch Exception &ex
+      /* IMFSD-4410: Log and return empty - caller handles the error */
+      %This.&m_Log.Error("DocuSign API exception: " | &ex.ToString());
+      Return "";
+   end-try;
+end-method;
+
+method buildEnvelopePayload
+   /+ &bu as String, &contractId as String, &signerName as String, &signerEmail as String +/
+   /+ Returns String +/
+   
+   /* Build DocuSign envelope JSON
+    * We're manually building JSON because PT 8.57 doesn't have JSON classes
+    * This is fragile but works. TODO: use proper JSON when we upgrade (IMFSD-4650) */
+   
+   Local string &sJson;
+   &sJson = "{";
+   &sJson = &sJson | """emailSubject"": ""Contract " | &contractId | " - Signature Required"",";
+   &sJson = &sJson | """emailBlurb"": ""Please review and sign the attached contract."",";
+   &sJson = &sJson | """status"": ""sent"",";
+   &sJson = &sJson | """recipients"": {";
+   &sJson = &sJson | "  ""signers"": [{";
+   &sJson = &sJson | "    ""email"": """ | &signerEmail | """,";
+   &sJson = &sJson | "    ""name"": """ | &signerName | """,";
+   &sJson = &sJson | "    ""recipientId"": ""1"",";
+   &sJson = &sJson | "    ""routingOrder"": ""1""";
+   /* TODO: Add counter-signer as recipientId 2 (IMFSD-4650) */
+   &sJson = &sJson | "  }]";
+   &sJson = &sJson | "},";
+   &sJson = &sJson | """documents"": [{";
+   &sJson = &sJson | "  ""documentId"": ""1"",";
+   &sJson = &sJson | "  ""name"": ""Contract_" | &contractId | ".pdf"",";
+   &sJson = &sJson | "  ""fileExtension"": ""pdf""";
+   &sJson = &sJson | "}]";
+   &sJson = &sJson | "}";
+   
+   Return &sJson;
+end-method;

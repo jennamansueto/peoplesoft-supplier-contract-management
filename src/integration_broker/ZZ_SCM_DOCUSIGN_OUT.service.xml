@@ -1,0 +1,40 @@
+<!--
+  Service Operation: ZZ_SCM_DOCUSIGN_OUT
+  Type: Outbound / Synchronous
+  Description: Calls DocuSign REST API for envelope management
+  
+  Node: DOCUSIGN_REST
+  Connector: HTTPTARGET
+  
+  Used by: ZZ_SCM_APP:ESignature:DocuSignAdapter
+  
+  Created: IMFSD-4201 (2023-11)
+  
+  NOTE: The base URL and auth token are set dynamically by the
+  DocuSignAdapter class, not statically in the node config.
+  The node only provides the connector framework.
+  
+  IMFSD-4410: Added retry count of 2 for transient failures
+-->
+<ServiceOperation>
+  <ServiceOperationName>ZZ_SCM_DOCUSIGN_OUT</ServiceOperationName>
+  <ServiceOperationType>SYNC</ServiceOperationType>
+  <Direction>OUTBOUND</Direction>
+  <Description>DocuSign REST API Integration</Description>
+  <RoutingType>EXTERNAL</RoutingType>
+  <QueueName>ZZ_SCM_ESIGN_Q</QueueName>
+  <Node>
+    <NodeName>DOCUSIGN_REST</NodeName>
+    <ConnectorID>HTTPTARGET</ConnectorID>
+    <Properties>
+      <Property name="Method">POST</Property>
+      <Property name="SendUncompressed">Y</Property>
+      <Property name="Timeout">30000</Property>
+      <Property name="RetryCount">2</Property>
+      <Property name="RetryInterval">5000</Property>
+      <Property name="ContentType">application/json</Property>
+    </Properties>
+  </Node>
+  <MessageVersion>VERSION_1</MessageVersion>
+  <Active>Y</Active>
+</ServiceOperation>

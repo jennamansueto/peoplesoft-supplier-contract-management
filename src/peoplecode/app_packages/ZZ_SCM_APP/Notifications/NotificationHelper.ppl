@@ -1,0 +1,181 @@
+/**********************************************************************
+ * Application Package: ZZ_SCM_APP:Notifications
+ * Class:   NotificationHelper
+ * 
+ * Queues email notifications for the batch notification sender
+ * (ZZ_SCM_NOTIF App Engine). Does NOT send directly - everything
+ * goes through the queue table PS_ZZ_SCM_NOTFQ.
+ *
+ * Why a queue? Original design (2018) wanted real-time via Integration
+ * Broker but the IB SMTP node was unreliable. Queue + batch is more
+ * resilient and gives us retry capability.
+ *
+ * History:
+ *   2018-05-01  rkrishna  IMFSD-1050  Initial
+ *   2019-03-10  rkrishna  IMFSD-1400  Added renewal notification
+ *   2022-10-01  jchen     IMFSD-3150  Added budget error notification
+ *   2023-11-22  mbartlett IMFSD-4201  Added e-sign notification
+ *   2024-01-08  jchen     IMFSD-4380  Perf: batch insert for bulk
+ **********************************************************************/
+
+class NotificationHelper
+   method NotificationHelper();
+   method QueueApprovalNotification(&bu As string, &contractId As string, &notifType As string);
+   method QueueExpirationNotification(&bu As string, &contractId As string);
+   method QueueRenewalNotification(&bu As string, &srcContractId As string, &newContractId As string);
+   method QueueBudgetErrorNotification(&bu As string, &contractId As string);
+   method QueueESignNotification(&bu As string, &contractId As string, &action As string);
+   method QueueCustomNotification(&bu As string, &contractId As string, &recipientId As string, &subject As string, &body As string);
+   
+private
+   method insertNotification(&bu As string, &contractId As string, &notifType As string, &recipientId As string, &subject As string, &body As string);
+   method getRecipientEmail(&oprid As string) Returns string;
+   method getContractOwner(&bu As string, &contractId As string) Returns string;
+   method buildApprovalSubject(&bu As string, &contractId As string) Returns string;
+   method buildExpirationBody(&bu As string, &contractId As string) Returns string;
+end-class;
+
+method NotificationHelper
+   /* No initialization needed */
+end-method;
+
+method QueueApprovalNotification
+   /+ &bu as String, &contractId as String, &notifType as String +/
+   
+   /* Determine who needs to be notified based on notification type */
+   /* APRV = new approval needed, RJCT = rejection notice to submitter */
+   
+   Local string &sRecipient, &sSubject, &sBody;
+   
+   If &notifType = "APRV" Then
+      /* Get next approver - this is approximate, actual routing is in Workflow class */
+      /* Known issue: if delegation changes between queue and send, wrong person gets notified */
+      /* Not fixing because batch sends within 15min anyway - IMFSD-3780 */
+      SQLExec("SELECT ZZ_ACTOR_OPRID FROM PS_ZZ_SCM_WFHST WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID = :2 AND ZZ_WF_SEQ = (SELECT MAX(ZZ_WF_SEQ) FROM PS_ZZ_SCM_WFHST WHERE BUSINESS_UNIT = :3 AND ZZ_CONTRACT_ID = :4)", &bu, &contractId, &bu, &contractId, &sRecipient);
+      &sSubject = %This.buildApprovalSubject(&bu, &contractId);
+      &sBody = "A supplier contract requires your approval." | Char(10) | Char(10) | "Contract: " | &contractId | Char(10) | "Business Unit: " | &bu | Char(10) | Char(10) | "Please log in to PeopleSoft to review and approve.";
+   Else
+      /* Rejection - notify submitter */
+      &sRecipient = %This.getContractOwner(&bu, &contractId);
+      &sSubject = "Contract " | &contractId | " - Rejected";
+      &sBody = "Your contract " | &contractId | " has been rejected. Please review the comments and resubmit.";
+   End-If;
+   
+   If All(&sRecipient) Then
+      %This.insertNotification(&bu, &contractId, &notifType, &sRecipient, &sSubject, &sBody);
+   End-If;
+end-method;
+
+method QueueExpirationNotification
+   /+ &bu as String, &contractId as String +/
+   
+   Local string &sOwner = %This.getContractOwner(&bu, &contractId);
+   Local string &sSubject = "Contract " | &contractId | " - Expired";
+   Local string &sBody = %This.buildExpirationBody(&bu, &contractId);
+   
+   %This.insertNotification(&bu, &contractId, "EXPR", &sOwner, &sSubject, &sBody);
+end-method;
+
+method QueueRenewalNotification
+   /+ &bu as String, &srcContractId as String, &newContractId as String +/
+   
+   Local string &sOwner = %This.getContractOwner(&bu, &srcContractId);
+   Local string &sSubject = "Contract Renewal: " | &srcContractId | " → " | &newContractId;
+   Local string &sBody = "Contract " | &srcContractId | " has been auto-renewed." | Char(10) | "New contract ID: " | &newContractId | Char(10) | "The new contract is in Draft status and requires submission for approval.";
+   
+   %This.insertNotification(&bu, &srcContractId, "RNWL", &sOwner, &sSubject, &sBody);
+end-method;
+
+method QueueBudgetErrorNotification
+   /+ &bu as String, &contractId as String +/
+   
+   /* Notify both the contract owner and the finance config contact */
+   Local string &sOwner = %This.getContractOwner(&bu, &contractId);
+   Local string &sFinContact;
+   SQLExec("SELECT ZZ_CONFIG_VALUE FROM PS_ZZ_SCM_CONFIG WHERE SETID = (SELECT SETID FROM PS_SET_CNTRL_REC WHERE SETCNTRLVALUE = :1 AND RECNAME = 'ZZ_SCM_CNTRCT') AND ZZ_CONFIG_KEY = 'FINANCE_CONTACT'", &bu, &sFinContact);
+   
+   Local string &sSubject = "URGENT: Budget Check Failed - Contract " | &contractId;
+   Local string &sBody = "The commitment control budget check failed for contract " | &contractId | " during activation." | Char(10) | "The contract has been activated but the encumbrance was NOT posted." | Char(10) | "Manual intervention required to post the budget entry.";
+   
+   %This.insertNotification(&bu, &contractId, "BDER", &sOwner, &sSubject, &sBody);
+   
+   If All(&sFinContact) And &sFinContact <> &sOwner Then
+      %This.insertNotification(&bu, &contractId, "BDER", &sFinContact, &sSubject, &sBody);
+   End-If;
+end-method;
+
+method QueueESignNotification
+   /+ &bu as String, &contractId as String, &action as String +/
+   
+   /* action: SENT/COMPLETE/DECLINED/VOIDED */
+   Local string &sOwner = %This.getContractOwner(&bu, &contractId);
+   Local string &sSubject = "E-Signature Update: Contract " | &contractId | " - " | &action;
+   Local string &sBody = "The e-signature status for contract " | &contractId | " has changed to: " | &action;
+   
+   %This.insertNotification(&bu, &contractId, "ESIG", &sOwner, &sSubject, &sBody);
+end-method;
+
+method QueueCustomNotification
+   /+ &bu as String, &contractId as String, &recipientId as String, &subject as String, &body as String +/
+   
+   %This.insertNotification(&bu, &contractId, "CUST", &recipientId, &subject, &body);
+end-method;
+
+/* --- Private --- */
+
+method insertNotification
+   /+ &bu as String, &contractId as String, &notifType as String, &recipientId as String, &subject as String, &body as String +/
+   
+   Local string &sEmail = %This.getRecipientEmail(&recipientId);
+   Local string &sNotifId;
+   
+   SQLExec("SELECT ZZ_SCM_NOTIF_SEQ.NEXTVAL FROM DUAL", &sNotifId);
+   
+   SQLExec("INSERT INTO PS_ZZ_SCM_NOTFQ (ZZ_NOTIF_ID, BUSINESS_UNIT, ZZ_CONTRACT_ID, ZZ_NOTIF_TYPE, ZZ_NOTIF_STATUS, ZZ_RECIPIENT_ID, ZZ_RECIPIENT_EMAIL, ZZ_SUBJECT, ZZ_BODY_TEXT, DTTM_CREATED, LASTUPDOPRID) VALUES (:1, :2, :3, :4, 'NEW', :5, :6, :7, :8, %DateTimeIn(:9), :10)", &sNotifId, &bu, &contractId, &notifType, &recipientId, &sEmail, &subject, &body, %DateTime, %OperatorId);
+end-method;
+
+method getRecipientEmail
+   /+ &oprid as String +/
+   /+ Returns String +/
+   
+   Local string &sEmail;
+   SQLExec("SELECT EMAILID FROM PSOPRDEFN WHERE OPRID = :1", &oprid, &sEmail);
+   Return &sEmail;
+end-method;
+
+method getContractOwner
+   /+ &bu as String, &contractId as String +/
+   /+ Returns String +/
+   
+   Local string &sOwner;
+   SQLExec("SELECT CREATED_BY FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID = :2 AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :3 AND ZZ_CONTRACT_ID = :4 AND EFFDT <= %DateIn(:5))", &bu, &contractId, &bu, &contractId, %Date, &sOwner);
+   Return &sOwner;
+end-method;
+
+method buildApprovalSubject
+   /+ &bu as String, &contractId as String +/
+   /+ Returns String +/
+   
+   Local string &sVendor, &sDescr;
+   Local number &nAmt;
+   SQLExec("SELECT V.NAME1, C.DESCR254, C.ZZ_TOTAL_AMT FROM PS_ZZ_SCM_CNTRCT C, PS_VENDOR V WHERE C.BUSINESS_UNIT = :1 AND C.ZZ_CONTRACT_ID = :2 AND V.SETID = C.SETID AND V.VENDOR_ID = C.VENDOR_ID AND C.EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :3 AND ZZ_CONTRACT_ID = :4 AND EFFDT <= %DateIn(:5))", &bu, &contractId, &bu, &contractId, %Date, &sVendor, &sDescr, &nAmt);
+   
+   Return "Approval Required: " | &contractId | " - " | &sVendor | " (" | String(&nAmt) | ")";
+end-method;
+
+method buildExpirationBody
+   /+ &bu as String, &contractId as String +/
+   /+ Returns String +/
+   
+   Local string &sAutoRenew;
+   SQLExec("SELECT ZZ_AUTO_RENEW_FLG FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID = :2 AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :3 AND ZZ_CONTRACT_ID = :4 AND EFFDT <= %DateIn(:5))", &bu, &contractId, &bu, &contractId, %Date, &sAutoRenew);
+   
+   Local string &sBody = "Contract " | &contractId | " has expired." | Char(10);
+   If &sAutoRenew = "Y" Then
+      &sBody = &sBody | "This contract is configured for auto-renewal. A renewal will be processed in the next batch run.";
+   Else
+      &sBody = &sBody | "This contract is NOT configured for auto-renewal. Please initiate a new contract or manual renewal if needed.";
+   End-If;
+   
+   Return &sBody;
+end-method;

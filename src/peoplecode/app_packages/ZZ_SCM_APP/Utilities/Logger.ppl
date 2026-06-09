@@ -1,0 +1,77 @@
+/**********************************************************************
+ * Application Package: ZZ_SCM_APP:Utilities
+ * Class:   Logger
+ * 
+ * Simple logging wrapper. Writes to PS message log and optionally
+ * to a custom log table (not yet implemented).
+ *
+ * Usage:
+ *   Local ZZ_SCM_APP:Utilities:Logger &log;
+ *   &log = create ZZ_SCM_APP:Utilities:Logger("MyModule");
+ *   &log.Info("Something happened");
+ *   &log.Error("Something bad happened");
+ *
+ * Originally rkrishna wanted this to write to a file but that's not
+ * practical in PeopleSoft online. MessageBox is the standard approach.
+ *
+ * History:
+ *   2018-04-01  rkrishna  IMFSD-1001  Initial
+ *   2023-04-05  mbartlett IMFSD-3501  Added Debug level
+ **********************************************************************/
+
+class Logger
+   method Logger(&moduleName As string);
+   method Info(&msg As string);
+   method Error(&msg As string);
+   method Debug(&msg As string);
+   method Warning(&msg As string);
+   
+private
+   instance string &m_Module;
+   instance boolean &m_DebugEnabled;
+   
+   method isDebugMode() Returns boolean;
+end-class;
+
+method Logger
+   /+ &moduleName as String +/
+   %This.&m_Module = &moduleName;
+   %This.&m_DebugEnabled = %This.isDebugMode();
+end-method;
+
+method Info
+   /+ &msg as String +/
+   /* MessageBox(0, "", 0, 0, "[" | %This.&m_Module | "] INFO: " | &msg); */
+   /* Commented out for production - too verbose. Uncomment for troubleshooting. */
+   /* Actually... leaving it on because support keeps asking for logs */
+   MessageBox(0, "", 0, 0, "[" | %This.&m_Module | "] " | &msg);
+end-method;
+
+method Error
+   /+ &msg as String +/
+   /* Errors always log */
+   MessageBox(0, "", 20100, 80, "[" | %This.&m_Module | "] ERROR: " | &msg);
+end-method;
+
+method Debug
+   /+ &msg as String +/
+   /* Only log in debug mode - controlled by config table */
+   If %This.&m_DebugEnabled Then
+      MessageBox(0, "", 0, 0, "[" | %This.&m_Module | "] DEBUG: " | &msg);
+   End-If;
+end-method;
+
+method Warning
+   /+ &msg as String +/
+   MessageBox(0, "", 20100, 81, "[" | %This.&m_Module | "] WARN: " | &msg);
+end-method;
+
+/* --- Private --- */
+
+method isDebugMode
+   /+ Returns Boolean +/
+   
+   Local string &sDebug;
+   SQLExec("SELECT ZZ_CONFIG_VALUE FROM PS_ZZ_SCM_CONFIG WHERE SETID = 'SHARE' AND ZZ_CONFIG_KEY = 'DEBUG_MODE' AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CONFIG WHERE SETID = 'SHARE' AND ZZ_CONFIG_KEY = 'DEBUG_MODE' AND EFFDT <= %DateIn(:1))", %Date, &sDebug);
+   Return (&sDebug = "Y");
+end-method;

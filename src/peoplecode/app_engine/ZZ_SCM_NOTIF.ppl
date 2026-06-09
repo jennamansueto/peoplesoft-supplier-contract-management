@@ -1,0 +1,149 @@
+/**********************************************************************
+ * Application Engine: ZZ_SCM_NOTIF
+ * Description: Batch Notification Sender
+ * 
+ * Processes the notification queue (PS_ZZ_SCM_NOTFQ) and sends
+ * emails via Integration Broker SMTP node.
+ *
+ * Run schedule: Every 15 minutes via Process Scheduler
+ * Run control: OPRID/RUN_CNTL_ID from PS_ZZ_SCM_RUNCTRL
+ *
+ * App Engine Structure:
+ *   Section: MAIN
+ *     Step 01: INIT     - Initialize, lock queue rows (PeopleCode)
+ *     Step 02: PROCESS  - Send each notification (PeopleCode)  
+ *     Step 03: CLEANUP  - Update statuses, handle errors (PeopleCode)
+ *
+ * History:
+ *   2018-05-15  rkrishna  IMFSD-1050  Initial
+ *   2021-03-10  rkrishna  IMFSD-2200  Added retry logic
+ *   2024-01-08  jchen     IMFSD-4380  Performance rewrite (batch lock)
+ **********************************************************************/
+
+/* ================================================================
+ * Section: MAIN
+ * Step 01: INIT
+ * Action: PeopleCode
+ * ================================================================ */
+
+import ZZ_SCM_APP:Utilities:Logger;
+
+Local ZZ_SCM_APP:Utilities:Logger &log;
+&log = create ZZ_SCM_APP:Utilities:Logger("ZZ_SCM_NOTIF.INIT");
+&log.Info("Notification batch starting - Process Instance: " | String(%ProcessInstance));
+
+/* Lock pending notifications for this run (IMFSD-4380)
+ * Previously we selected FOR UPDATE which caused contention when
+ * two batch instances ran simultaneously. Now we stamp them with
+ * our process instance first. */
+
+Local number &nQueued;
+SQLExec("UPDATE PS_ZZ_SCM_NOTFQ SET ZZ_PROC_INSTANCE = :1, ZZ_NOTIF_STATUS = 'PRC', LASTUPDDTTM = SYSTIMESTAMP WHERE ZZ_NOTIF_STATUS = 'NEW' AND ZZ_PROC_INSTANCE IS NULL AND ZZ_RETRY_CNT < 3 AND ROWNUM <= 500", %ProcessInstance, &nQueued);
+
+/* Also pick up failed ones for retry (max 3 attempts) */
+SQLExec("UPDATE PS_ZZ_SCM_NOTFQ SET ZZ_PROC_INSTANCE = :1, ZZ_NOTIF_STATUS = 'PRC', LASTUPDDTTM = SYSTIMESTAMP WHERE ZZ_NOTIF_STATUS = 'ERR' AND ZZ_PROC_INSTANCE IS NULL AND ZZ_RETRY_CNT < 3 AND DTTM_CREATED > SYSTIMESTAMP - INTERVAL '7' DAY AND ROWNUM <= 100", %ProcessInstance);
+
+CommitWork();
+
+&log.Info("Notifications locked for processing");
+
+
+/* ================================================================
+ * Section: MAIN
+ * Step 02: PROCESS
+ * Action: PeopleCode
+ * ================================================================ */
+
+Local SQL &sqlNotifs;
+Local string &sNotifId, &sEmail, &sSubject, &sBody, &sBU, &sContractId;
+Local number &nRetryCnt;
+Local number &nSent = 0;
+Local number &nFailed = 0;
+
+&sqlNotifs = CreateSQL("SELECT ZZ_NOTIF_ID, ZZ_RECIPIENT_EMAIL, ZZ_SUBJECT, ZZ_BODY_TEXT, ZZ_RETRY_CNT, BUSINESS_UNIT, ZZ_CONTRACT_ID FROM PS_ZZ_SCM_NOTFQ WHERE ZZ_PROC_INSTANCE = :1 AND ZZ_NOTIF_STATUS = 'PRC' ORDER BY DTTM_CREATED", %ProcessInstance);
+
+While &sqlNotifs.Fetch(&sNotifId, &sEmail, &sSubject, &sBody, &nRetryCnt, &sBU, &sContractId)
+   
+   /* Skip if no email address */
+   If None(&sEmail) Then
+      SQLExec("UPDATE PS_ZZ_SCM_NOTFQ SET ZZ_NOTIF_STATUS = 'ERR', ZZ_ERROR_MSG = 'No email address', LASTUPDDTTM = SYSTIMESTAMP WHERE ZZ_NOTIF_ID = :1", &sNotifId);
+      &nFailed = &nFailed + 1;
+      Continue;
+   End-If;
+   
+   /* Send via Integration Broker SMTP */
+   Local boolean &bSent = False;
+   
+   try
+      Local Message &msgEmail;
+      &msgEmail = CreateMessage(Operation.ZZ_SCM_SMTP_OUT);
+      
+      /* Build SMTP message */
+      /* The IB SMTP connector is configured on the SMTP_NOTIFY node */
+      &msgEmail.IBInfo.IBConnectorInfo.ConnectorName = "SMTPTARGET";
+      &msgEmail.IBInfo.IBConnectorInfo.AddConnectorProperties("sendto", &sEmail, %Header);
+      &msgEmail.IBInfo.IBConnectorInfo.AddConnectorProperties("subject", &sSubject, %Header);
+      
+      /* Get the FROM address from config */
+      Local string &sFromAddr;
+      SQLExec("SELECT ZZ_CONFIG_VALUE FROM PS_ZZ_SCM_CONFIG WHERE SETID = 'SHARE' AND ZZ_CONFIG_KEY = 'NOTIF_FROM_EMAIL' AND EFF_STATUS = 'A' AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CONFIG WHERE SETID = 'SHARE' AND ZZ_CONFIG_KEY = 'NOTIF_FROM_EMAIL' AND EFFDT <= %DateIn(:1))", %Date, &sFromAddr);
+      
+      If None(&sFromAddr) Then
+         &sFromAddr = "noreply-scm@imf.org"; /* fallback hardcoded - not ideal */
+      End-If;
+      
+      &msgEmail.IBInfo.IBConnectorInfo.AddConnectorProperties("sendfrom", &sFromAddr, %Header);
+      &msgEmail.SetContentString(&sBody);
+      
+      /* Send synchronously */
+      Local Message &msgResp;
+      &msgResp = %IntBroker.SyncRequest(&msgEmail);
+      
+      If &msgResp.ResponseStatus = 0 Then
+         &bSent = True;
+      End-If;
+      
+   catch Exception &exSend
+      /* IB failures are common when SMTP is down for maintenance */
+      /* Just log and let retry handle it */
+      &bSent = False;
+   end-try;
+   
+   /* Update notification status */
+   If &bSent Then
+      SQLExec("UPDATE PS_ZZ_SCM_NOTFQ SET ZZ_NOTIF_STATUS = 'SNT', ZZ_SENT_DTTM = SYSTIMESTAMP, ZZ_ERROR_MSG = NULL, LASTUPDDTTM = SYSTIMESTAMP WHERE ZZ_NOTIF_ID = :1", &sNotifId);
+      &nSent = &nSent + 1;
+   Else
+      SQLExec("UPDATE PS_ZZ_SCM_NOTFQ SET ZZ_NOTIF_STATUS = 'ERR', ZZ_RETRY_CNT = ZZ_RETRY_CNT + 1, ZZ_PROC_INSTANCE = NULL, ZZ_ERROR_MSG = 'SMTP send failed', LASTUPDDTTM = SYSTIMESTAMP WHERE ZZ_NOTIF_ID = :1", &sNotifId);
+      &nFailed = &nFailed + 1;
+   End-If;
+   
+   /* Commit every 25 to avoid long transactions */
+   If Mod(&nSent + &nFailed, 25) = 0 Then
+      CommitWork();
+   End-If;
+   
+End-While;
+&sqlNotifs.Close();
+
+CommitWork();
+&log.Info("Processing complete: " | String(&nSent) | " sent, " | String(&nFailed) | " failed");
+
+
+/* ================================================================
+ * Section: MAIN
+ * Step 03: CLEANUP
+ * Action: PeopleCode
+ * ================================================================ */
+
+/* Clean up any notifications that got stuck in PRC status
+ * (shouldn't happen but has been observed after app server crash) */
+SQLExec("UPDATE PS_ZZ_SCM_NOTFQ SET ZZ_NOTIF_STATUS = 'NEW', ZZ_PROC_INSTANCE = NULL WHERE ZZ_NOTIF_STATUS = 'PRC' AND ZZ_PROC_INSTANCE = :1", %ProcessInstance);
+
+/* Archive old sent notifications (> 90 days) */
+/* Actually don't delete - compliance team said we need to keep them */
+/* IMFSD-3401: Just flag them instead */
+/* SQLExec("DELETE FROM PS_ZZ_SCM_NOTFQ WHERE ZZ_NOTIF_STATUS = 'SNT' AND ZZ_SENT_DTTM < SYSTIMESTAMP - INTERVAL '90' DAY"); */
+
+/* Log final stats */
+&log.Info("ZZ_SCM_NOTIF complete for Process Instance " | String(%ProcessInstance));

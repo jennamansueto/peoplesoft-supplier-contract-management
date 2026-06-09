@@ -1,0 +1,35 @@
+<!--
+  Service Operation: ZZ_SCM_CNTRCT_IN
+  Type: Inbound / Synchronous Request-Response
+  Description: Receives contract creation requests from upstream procurement
+  
+  Handler: ZZ_SCM_CNTRCT_IN.handler.ppl
+  
+  Used by: Oracle Procurement Cloud integration (via middleware)
+           Legacy SAP SRM bridge (scheduled batch push)
+  
+  Created: IMFSD-1200 (2018-08)
+  Modified: IMFSD-2300 (2021-04) - added line-level data support
+  Modified: IMFSD-3650 (2023-06) - added error response format
+-->
+<ServiceOperation>
+  <ServiceOperationName>ZZ_SCM_CNTRCT_IN</ServiceOperationName>
+  <ServiceOperationType>SYNC</ServiceOperationType>
+  <Direction>INBOUND</Direction>
+  <Description>Inbound Contract Creation from Procurement</Description>
+  <RoutingType>EXTERNAL</RoutingType>
+  <QueueName>ZZ_SCM_INBOUND_Q</QueueName>
+  <Handler>
+    <HandlerType>PEOPLECODE</HandlerType>
+    <AppPackageName>ZZ_SCM_IB_HANDLERS</AppPackageName>
+    <ClassName>ContractInbound</ClassName>
+    <MethodName>OnRequest</MethodName>
+  </Handler>
+  <MessageSchema>
+    <RequestMessage>ZZ_SCM_CNTRCT_MSG</RequestMessage>
+    <ResponseMessage>ZZ_SCM_CNTRCT_RESP_MSG</ResponseMessage>
+  </MessageSchema>
+  <MessageVersion>VERSION_2</MessageVersion>
+  <Active>Y</Active>
+  <SecurityProfile>ZZ_SCM_IB_SECURITY</SecurityProfile>
+</ServiceOperation>

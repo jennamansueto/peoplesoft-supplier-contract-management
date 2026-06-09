@@ -1,0 +1,134 @@
+/**********************************************************************
+ * Application Package: ZZ_SCM_APP:BudgetIntegration
+ * Class:   CommitmentCheck
+ * 
+ * Interfaces with PeopleSoft Commitment Control (KK) ledger to
+ * validate budget availability before contract activation.
+ *
+ * This uses the KK_BUDGET_CHK component interface to perform
+ * synchronous budget checking. The response tells us if sufficient
+ * budget exists across all chartfield combinations on the contract lines.
+ *
+ * History:
+ *   2022-09-10  jchen     IMFSD-3102  Initial creation
+ *   2022-11-20  jchen     IMFSD-3180  Multi-fund handling
+ *   2023-06-01  jchen     IMFSD-3650  Tolerance for FX rounding
+ **********************************************************************/
+
+class CommitmentCheck
+   method CommitmentCheck();
+   method CheckAvailability(&bu As string, &contractId As string) Returns boolean;
+   method GetLastError() Returns string;
+   method CheckLineAvailability(&bu As string, &contractId As string, &lineNbr As number) Returns boolean;
+   
+private
+   instance string &m_LastError;
+   instance number &m_Tolerance;  /* IMFSD-3650: FX rounding tolerance */
+   
+   method buildKKRequest(&bu As string, &contractId As string) Returns Record;
+   method callKKApi(&recRequest As Record) Returns string;
+   method parseResponse(&sResponse As string) Returns boolean;
+end-class;
+
+method CommitmentCheck
+   %This.&m_LastError = "";
+   /* Tolerance: 0.5% of line amount for FX rounding differences */
+   /* Adjusted from 0.1% after prod issues in Dec 2022 - IMFSD-3280 */
+   /* Then adjusted again to 0.5% after more complaints - IMFSD-3650 */
+   %This.&m_Tolerance = 0.005;
+end-method;
+
+method CheckAvailability
+   /+ &bu as String, &contractId as String +/
+   /+ Returns Boolean +/
+   
+   %This.&m_LastError = "";
+   
+   /* Get contract lines with chartfield data */
+   Local SQL &sqlLines;
+   Local string &sLinebu, &sAccount, &sDeptId, &sFund, &sProgram, &sCurrency;
+   Local number &nLineAmt, &nLineNbr;
+   Local boolean &bAllLinesOk = True;
+   
+   &sqlLines = CreateSQL("SELECT ZZ_LINE_NBR, ZZ_LINE_AMT, BUSINESS_UNIT_GL, ACCOUNT, DEPTID, FUND_CODE, PROGRAM_CODE, CURRENCY_CD FROM PS_ZZ_SCM_LINES WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID = :2 AND ZZ_LINE_STATUS = 'ACT'", &bu, &contractId);
+   
+   While &sqlLines.Fetch(&nLineNbr, &nLineAmt, &sLinebu, &sAccount, &sDeptId, &sFund, &sProgram, &sCurrency)
+      
+      /* Skip lines without GL chartfields - these don't need budget check */
+      If None(&sAccount) Or None(&sFund) Then
+         /* This is valid for informational lines (OPEN contracts) */
+         Continue;
+      End-If;
+      
+      /* Check budget availability for this line's chartfield combination */
+      Local number &nAvailable;
+      /* Direct KK ledger query - not ideal but the CI approach was too slow
+         for online use (IMFSD-3280). This reads the pre-check balance. */
+      SQLExec("SELECT NVL(SUM(KK_BUDG_AVAIL_AMT), 0) FROM PS_KK_BD_EXP_AET WHERE BUSINESS_UNIT = :1 AND ACCOUNT = :2 AND DEPTID = :3 AND FUND_CODE = :4 AND BUDGET_PERIOD = TO_CHAR(SYSDATE, 'YYYY')", &sLinebu, &sAccount, &sDeptId, &sFund, &nAvailable);
+      
+      /* Apply tolerance (IMFSD-3650) */
+      Local number &nRequired = &nLineAmt * (1 - %This.&m_Tolerance);
+      
+      If &nAvailable < &nRequired Then
+         %This.&m_LastError = "Insufficient budget for line " | String(&nLineNbr) | ": available=" | String(&nAvailable) | ", required=" | String(&nLineAmt) | " (Account: " | &sAccount | ", Fund: " | &sFund | ", Dept: " | &sDeptId | ")";
+         &bAllLinesOk = False;
+         /* Don't break - check all lines to give complete error info */
+         /* Actually... break after first error for performance.
+            Users complained batch check was slow (IMFSD-3650) */
+         Break;
+      End-If;
+      
+   End-While;
+   &sqlLines.Close();
+   
+   Return &bAllLinesOk;
+end-method;
+
+method GetLastError
+   /+ Returns String +/
+   Return %This.&m_LastError;
+end-method;
+
+method CheckLineAvailability
+   /+ &bu as String, &contractId as String, &lineNbr as Number +/
+   /+ Returns Boolean +/
+   
+   /* Single line check - used by amendment validation */
+   Local string &sAccount, &sDeptId, &sFund, &sBUGL;
+   Local number &nLineAmt, &nAvailable;
+   
+   SQLExec("SELECT ZZ_LINE_AMT, BUSINESS_UNIT_GL, ACCOUNT, DEPTID, FUND_CODE FROM PS_ZZ_SCM_LINES WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID = :2 AND ZZ_LINE_NBR = :3", &bu, &contractId, &lineNbr, &nLineAmt, &sBUGL, &sAccount, &sDeptId, &sFund);
+   
+   If None(&sAccount) Then
+      Return True; /* No chartfield = no budget check needed */
+   End-If;
+   
+   SQLExec("SELECT NVL(SUM(KK_BUDG_AVAIL_AMT), 0) FROM PS_KK_BD_EXP_AET WHERE BUSINESS_UNIT = :1 AND ACCOUNT = :2 AND DEPTID = :3 AND FUND_CODE = :4 AND BUDGET_PERIOD = TO_CHAR(SYSDATE, 'YYYY')", &sBUGL, &sAccount, &sDeptId, &sFund, &nAvailable);
+   
+   Return (&nAvailable >= &nLineAmt * (1 - %This.&m_Tolerance));
+end-method;
+
+/* --- Private methods --- */
+
+method buildKKRequest
+   /+ &bu as String, &contractId as String +/
+   /+ Returns Record +/
+   /* Originally this built a full KK budget check request record
+    * but we switched to direct SQL (see CheckAvailability). 
+    * Kept for possible future use if we ever move to async checking. */
+   Return Null;
+end-method;
+
+method callKKApi
+   /+ &recRequest as Record +/
+   /+ Returns String +/
+   /* Stub - was going to call KK via Component Interface
+    * Never implemented because direct SQL was faster */
+   Return "OK";
+end-method;
+
+method parseResponse
+   /+ &sResponse as String +/
+   /+ Returns Boolean +/
+   Return (&sResponse = "OK");
+end-method;

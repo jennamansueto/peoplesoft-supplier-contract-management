@@ -1,0 +1,162 @@
+<!--
+  Page: ZZ_SCM_CNTRCT_DTL
+  Component: ZZ_SCM_CNTRCT
+  Description: Contract Detail Page (main data entry page)
+  
+  This is the primary page users interact with for creating and editing
+  supplier contracts. Contains the header fields and a scroll area 
+  for contract lines.
+  
+  Layout (simplified):
+  ========================================================================
+  |  Contract Detail                               [Save] [Return]       |
+  |----------------------------------------------------------------------|
+  |  HEADER GROUP BOX                                                    |
+  |  Contract ID: GL001-2024-000123    Status: [Active ▼]               |
+  |  Business Unit: GL001              Type: [Master Agreement ▼]        |
+  |  Vendor: [0001234] ABC Corp Ltd    Currency: [USD ▼]                |
+  |  Description: [_____________________________________________]        |
+  |                                                                      |
+  |  DATES GROUP BOX                                                     |
+  |  Start Date: [01/01/2024]   End Date: [12/31/2025]                  |
+  |  Original Start: 01/01/2020  Auto-Renew: [✓]  Term (months): [12]  |
+  |                                                                      |
+  |  AMOUNTS GROUP BOX                                                   |
+  |  Total Amount:    $1,250,000.00   Consumed: $875,500.00             |
+  |  Consumed %:      [===70%===---]  (progress bar - derived field)    |
+  |  Days to Expiry:  245                                                |
+  |                                                                      |
+  |  BUDGET GROUP BOX  (IMFSD-3102)                                      |
+  |  Budget Status: Valid    KK Transaction: ZSCM20240115-00001234      |
+  |                                                                      |
+  |  E-SIGNATURE GROUP BOX  (IMFSD-4201, hidden if not configured)       |
+  |  E-Sign Required: [✓]   Status: Completed   Envelope: xxx-xxx      |
+  |                                                                      |
+  |  APPROVAL GROUP BOX                                                  |
+  |  Approval Path: [AWE ▼]   Amendments: 3                            |
+  |                                                                      |
+  |----------------------------------------------------------------------|
+  |  CONTRACT LINES  (Scroll Area - Level 1)                             |
+  |  +----+----------------------------+--------+------------+-------+   |
+  |  | Ln | Description                | Item   | Amount     | UOM   |   |
+  |  +----+----------------------------+--------+------------+-------+   |
+  |  |  1 | Consulting services        | SVC001 | 500,000.00 | EA    |   |
+  |  |  2 | Software licenses          | SW0012 | 450,000.00 | EA    |   |
+  |  |  3 | Hardware maintenance       | HW0034 | 300,000.00 | MO    |   |
+  |  +----+----------------------------+--------+------------+-------+   |
+  |  [+] [−]  (Add/Delete line buttons)                                  |
+  |                                                                      |
+  |  COMMENTS                                                            |
+  |  [_______________________________________________]                   |
+  |  [_______________________________________________]                   |
+  |                                                                      |
+  |  AUDIT FOOTER                                                        |
+  |  Last Updated: 2024-01-15 14:32:01 by JCHEN                         |
+  |  Created: 2020-03-01 09:15:00 by RKRISHNA                           |
+  ========================================================================
+  
+  Created: IMFSD-1001 (2018-04)
+  Modified: IMFSD-3102 (2022-09) - added budget section
+  Modified: IMFSD-3055 (2022-06) - added approval path selector
+  Modified: IMFSD-4201 (2023-11) - added e-signature section
+  Modified: IMFSD-4015 (2023-08) - hid vendor risk score field
+-->
+<Page name="ZZ_SCM_CNTRCT_DTL" type="STANDARD">
+  <Title>Contract Detail</Title>
+  <PrimaryRecord>ZZ_SCM_CNTRCT</PrimaryRecord>
+  <WorkRecord>ZZ_SCM_CNTRCT_WRK</WorkRecord>
+  
+  <GroupBox name="GB_HEADER" label="Contract Information" col="1" row="1" colspan="4">
+    <Field record="ZZ_SCM_CNTRCT" name="ZZ_CONTRACT_ID" type="EDIT_BOX" label="Contract ID" displayOnly="Y" row="1" col="1"/>
+    <Field record="ZZ_SCM_CNTRCT" name="ZZ_CNTRCT_STATUS" type="DROPDOWN" label="Status" row="1" col="2">
+      <Translate>
+        <Value code="DFT">Draft</Value>
+        <Value code="PND">Pending Approval</Value>
+        <Value code="ACT">Active</Value>
+        <Value code="EXP">Expired</Value>
+        <Value code="CLS">Closed</Value>
+        <Value code="CAN">Cancelled</Value>
+        <Value code="REJ">Rejected</Value>
+      </Translate>
+    </Field>
+    <Field record="ZZ_SCM_CNTRCT" name="BUSINESS_UNIT" type="EDIT_BOX" label="Business Unit" row="2" col="1"/>
+    <Field record="ZZ_SCM_CNTRCT" name="ZZ_CNTRCT_TYPE" type="DROPDOWN" label="Contract Type" row="2" col="2">
+      <Translate>
+        <Value code="MSTR">Master Agreement</Value>
+        <Value code="BLNK">Blanket Order</Value>
+        <Value code="FXP">Fixed Price</Value>
+        <Value code="OPEN">Open/Call-Off</Value>
+      </Translate>
+    </Field>
+    <Field record="ZZ_SCM_CNTRCT" name="VENDOR_ID" type="EDIT_BOX" label="Vendor" row="3" col="1" prompt="VENDOR_LOOKUP"/>
+    <Field record="ZZ_SCM_CNTRCT" name="CURRENCY_CD" type="DROPDOWN" label="Currency" row="3" col="2"/>
+    <Field record="ZZ_SCM_CNTRCT" name="DESCR254" type="LONG_EDIT_BOX" label="Description" row="4" col="1" colspan="2"/>
+  </GroupBox>
+  
+  <GroupBox name="GB_DATES" label="Dates &amp; Renewal" col="1" row="2" colspan="2">
+    <Field record="ZZ_SCM_CNTRCT" name="ZZ_START_DT" type="DATE" label="Start Date" row="1" col="1"/>
+    <Field record="ZZ_SCM_CNTRCT" name="ZZ_END_DT" type="DATE" label="End Date" row="1" col="2"/>
+    <Field record="ZZ_SCM_CNTRCT" name="ZZ_ORIG_START_DT" type="DATE" label="Original Start" displayOnly="Y" row="2" col="1"/>
+    <Field record="ZZ_SCM_CNTRCT" name="ZZ_AUTO_RENEW_FLG" type="CHECKBOX" label="Auto-Renew" row="2" col="2"/>
+    <Field record="ZZ_SCM_CNTRCT" name="ZZ_RENEW_TERM_MTHS" type="EDIT_BOX" label="Renewal Term (Months)" row="3" col="1"/>
+  </GroupBox>
+  
+  <GroupBox name="GB_AMOUNTS" label="Amounts" col="3" row="2" colspan="2">
+    <Field record="ZZ_SCM_CNTRCT" name="ZZ_TOTAL_AMT" type="EDIT_BOX" label="Total Amount" row="1" col="1"/>
+    <Field record="ZZ_SCM_CNTRCT" name="ZZ_CONSUMED_AMT" type="EDIT_BOX" label="Consumed" displayOnly="Y" row="1" col="2"/>
+    <Field record="ZZ_SCM_CNTRCT_WRK" name="ZZ_PCT_CONSUMED" type="EDIT_BOX" label="% Consumed" displayOnly="Y" row="2" col="1"/>
+    <Field record="ZZ_SCM_CNTRCT_WRK" name="ZZ_DAYS_TO_EXPIRY" type="EDIT_BOX" label="Days to Expiry" displayOnly="Y" row="2" col="2"/>
+  </GroupBox>
+  
+  <GroupBox name="GB_BUDGET" label="Budget / Commitment Control" col="1" row="3" colspan="4" visible="conditional">
+    <!-- Visible only when SETID has KK enabled (IMFSD-3102) -->
+    <Field record="ZZ_SCM_CNTRCT" name="ZZ_BUDGET_STATUS" type="EDIT_BOX" label="Budget Status" displayOnly="Y" row="1" col="1"/>
+    <Field record="ZZ_SCM_CNTRCT" name="ZZ_KK_TRAN_ID" type="EDIT_BOX" label="KK Transaction ID" displayOnly="Y" row="1" col="2"/>
+  </GroupBox>
+  
+  <GroupBox name="GB_ESIGN" label="E-Signature" col="1" row="4" colspan="4" visible="conditional">
+    <!-- Hidden if ESIGN_ENABLED != Y for this SETID (IMFSD-4201) -->
+    <Field record="ZZ_SCM_CNTRCT" name="ZZ_ESIGN_REQD" type="CHECKBOX" label="E-Signature Required" row="1" col="1"/>
+    <Field record="ZZ_SCM_CNTRCT" name="ZZ_ESIGN_STATUS" type="EDIT_BOX" label="E-Sign Status" displayOnly="Y" row="1" col="2"/>
+    <Field record="ZZ_SCM_CNTRCT" name="ZZ_ESIGN_ENVLP_ID" type="EDIT_BOX" label="DocuSign Envelope" displayOnly="Y" row="2" col="1"/>
+  </GroupBox>
+  
+  <GroupBox name="GB_APPROVAL" label="Approval" col="1" row="5" colspan="2">
+    <Field record="ZZ_SCM_CNTRCT" name="ZZ_APPROVAL_PATH" type="DROPDOWN" label="Approval Path" row="1" col="1">
+      <Translate>
+        <Value code="LEG">Legacy Workflow</Value>
+        <Value code="AWE">Approval Framework (AWE)</Value>
+      </Translate>
+    </Field>
+    <Field record="ZZ_SCM_CNTRCT_WRK" name="ZZ_AMEND_DISPLAY" type="EDIT_BOX" label="Amendments" displayOnly="Y" row="1" col="2"/>
+  </GroupBox>
+  
+  <!-- DEPRECATED: Vendor Risk Score was here (IMFSD-4015 removed) -->
+  <!-- <Field record="ZZ_SCM_CNTRCT" name="ZZ_VENDOR_RISK_SCR" type="EDIT_BOX" label="Vendor Risk Score" displayOnly="Y"/> -->
+  
+  <ScrollArea name="SA_LINES" record="ZZ_SCM_LINES" level="1" label="Contract Lines" row="6" col="1" colspan="4" occurs="10">
+    <Column record="ZZ_SCM_LINES" name="ZZ_LINE_NBR" label="Line" width="5" displayOnly="Y"/>
+    <Column record="ZZ_SCM_LINES" name="DESCR254" label="Description" width="30"/>
+    <Column record="ZZ_SCM_LINES" name="ITM_ID" label="Item ID" width="12" prompt="ITEM_LOOKUP"/>
+    <Column record="ZZ_SCM_LINES" name="ZZ_LINE_AMT" label="Amount" width="15"/>
+    <Column record="ZZ_SCM_LINES" name="CURRENCY_CD" label="Curr" width="5"/>
+    <Column record="ZZ_SCM_LINES" name="QTY" label="Qty" width="8"/>
+    <Column record="ZZ_SCM_LINES" name="UNIT_OF_MEASURE" label="UOM" width="5"/>
+    <Column record="ZZ_SCM_LINES" name="ZZ_LINE_STATUS" label="Status" width="5"/>
+    <Column record="ZZ_SCM_LINES" name="ZZ_CONSUMED_AMT" label="Consumed" width="15" displayOnly="Y"/>
+    <Column record="ZZ_SCM_LINES" name="ACCOUNT" label="Account" width="10"/>
+    <Column record="ZZ_SCM_LINES" name="DEPTID" label="Dept" width="10"/>
+    <Column record="ZZ_SCM_LINES" name="FUND_CODE" label="Fund" width="5"/>
+  </ScrollArea>
+  
+  <GroupBox name="GB_COMMENTS" label="Comments" col="1" row="7" colspan="4">
+    <Field record="ZZ_SCM_CNTRCT" name="COMMENTS_2000" type="LONG_EDIT_BOX" label="" row="1" col="1"/>
+  </GroupBox>
+  
+  <GroupBox name="GB_AUDIT" label="" col="1" row="8" colspan="4">
+    <Field record="ZZ_SCM_CNTRCT" name="LASTUPDDTTM" type="EDIT_BOX" label="Last Updated" displayOnly="Y" row="1" col="1"/>
+    <Field record="ZZ_SCM_CNTRCT" name="LASTUPDOPRID" type="EDIT_BOX" label="Updated By" displayOnly="Y" row="1" col="2"/>
+    <Field record="ZZ_SCM_CNTRCT" name="DTTM_CREATED" type="EDIT_BOX" label="Created" displayOnly="Y" row="2" col="1"/>
+    <Field record="ZZ_SCM_CNTRCT" name="CREATED_BY" type="EDIT_BOX" label="Created By" displayOnly="Y" row="2" col="2"/>
+  </GroupBox>
+</Page>

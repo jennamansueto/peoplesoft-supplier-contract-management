@@ -1,0 +1,74 @@
+/**********************************************************************
+ * Component: ZZ_SCM_CNTRCT (Supplier Contract)
+ * Event:     RowInit (Level 0)
+ * 
+ * Sets up display-only fields, calculates derived values.
+ *
+ * Author: R. Krishnamurthy (2018-04)
+ * Mod:    M. Bartlett (2023-04) - added e-sign display logic
+ **********************************************************************/
+
+Local Record &rec;
+Local number &nPctConsumed;
+Local string &sStatus;
+
+&rec = GetRecord(Record.ZZ_SCM_CNTRCT);
+&sStatus = &rec.ZZ_CNTRCT_STATUS.Value;
+
+/* Calculate consumed percentage for display */
+If &rec.ZZ_TOTAL_AMT.Value > 0 Then
+   &nPctConsumed = Round((&rec.ZZ_CONSUMED_AMT.Value / &rec.ZZ_TOTAL_AMT.Value) * 100, 2);
+Else
+   &nPctConsumed = 0;
+End-If;
+
+/* Set derived display field (defined on page, not in DB) */
+ZZ_SCM_CNTRCT_WRK.ZZ_PCT_CONSUMED.Value = &nPctConsumed;
+
+/* Color-code consumed percentage */
+Evaluate True
+When &nPctConsumed >= 90
+   ZZ_SCM_CNTRCT_WRK.ZZ_PCT_CONSUMED.DisplayColor = 1; /* Red */
+When &nPctConsumed >= 75
+   ZZ_SCM_CNTRCT_WRK.ZZ_PCT_CONSUMED.DisplayColor = 5; /* Orange */
+When-Other
+   ZZ_SCM_CNTRCT_WRK.ZZ_PCT_CONSUMED.DisplayColor = 0; /* Default */
+End-Evaluate;
+
+/* Days until expiry */
+If All(&rec.ZZ_END_DT.Value) Then
+   Local number &nDaysLeft;
+   &nDaysLeft = &rec.ZZ_END_DT.Value - %Date;
+   ZZ_SCM_CNTRCT_WRK.ZZ_DAYS_TO_EXPIRY.Value = &nDaysLeft;
+   
+   If &nDaysLeft <= 30 And &sStatus = "ACT" Then
+      ZZ_SCM_CNTRCT_WRK.ZZ_DAYS_TO_EXPIRY.DisplayColor = 1;
+   End-If;
+Else
+   ZZ_SCM_CNTRCT_WRK.ZZ_DAYS_TO_EXPIRY.Value = 0;
+End-If;
+
+/* Gray out fields based on status */
+If &sStatus = "ACT" Or &sStatus = "EXP" Or &sStatus = "CLS" Or &sStatus = "CAN" Then
+   &rec.ZZ_CNTRCT_TYPE.Enabled = False;
+   &rec.VENDOR_ID.Enabled = False;
+   &rec.ZZ_START_DT.Enabled = False;
+   &rec.CURRENCY_CD.Enabled = False;
+End-If;
+
+/* Only show e-sign fields if e-sign is configured for this SETID (IMFSD-4201) */
+Local string &sEsignEnabled;
+SQLExec("SELECT ZZ_CONFIG_VALUE FROM PS_ZZ_SCM_CONFIG WHERE SETID = :1 AND ZZ_CONFIG_KEY = 'ESIGN_ENABLED' AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CONFIG WHERE SETID = :2 AND ZZ_CONFIG_KEY = 'ESIGN_ENABLED' AND EFFDT <= %DateIn(:3))", &rec.SETID.Value, &rec.SETID.Value, %Date, &sEsignEnabled);
+
+If &sEsignEnabled <> "Y" Then
+   &rec.ZZ_ESIGN_REQD.Visible = False;
+   &rec.ZZ_ESIGN_STATUS.Visible = False;
+End-If;
+
+/* Amendment count display */
+ZZ_SCM_CNTRCT_WRK.ZZ_AMEND_DISPLAY.Value = "Amendments: " | String(&rec.ZZ_AMENDMENT_CNT.Value);
+
+/* DEPRECATED: hide vendor risk score field - IMFSD-4015 */
+/* &rec.ZZ_VENDOR_RISK_SCR.Visible = True; */
+/* The above was the old code. Field is now always hidden but column retained. */
+&rec.ZZ_VENDOR_RISK_SCR.Visible = False;

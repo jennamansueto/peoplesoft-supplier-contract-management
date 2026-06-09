@@ -1,0 +1,42 @@
+<!--
+  Page: ZZ_SCM_SEARCH
+  Component: ZZ_SCM_CNTRCT
+  Description: Contract Search Page (Search Record criteria page)
+  
+  This is the standard PS search page displayed when users navigate to
+  the Supplier Contract Management component. Users enter search 
+  criteria here before the main contract page opens.
+  
+  Search Record: ZZ_SCM_SRCH_VW (view joining contract header with vendor)
+  
+  Layout:
+  ========================================================================
+  |  Supplier Contract Search                                            |
+  |----------------------------------------------------------------------|
+  |  Business Unit:    [________]  (dropdown, required)                  |
+  |  Contract ID:      [_______________]  (text, optional)               |
+  |  Vendor ID:        [__________] [?]  (text + prompt button)          |
+  |  Contract Status:  [________]  (dropdown: All/DFT/PND/ACT/EXP/CLS)  |
+  |  Contract Type:    [________]  (dropdown: All/MSTR/BLNK/FXP/OPEN)   |
+  |  Date Range:       [__________] to [__________]  (date pickers)      |
+  |                                                                      |
+  |  [Search] [Clear] [Add a New Value]                                  |
+  ========================================================================
+  
+  Created: IMFSD-1001 (2018-04)
+  Modified: IMFSD-2890 (2022-01) - added CAN to status dropdown
+-->
+<Page name="ZZ_SCM_SEARCH" type="SEARCH">
+  <Title>Supplier Contract Search</Title>
+  <SearchRecord>ZZ_SCM_SRCH_VW</SearchRecord>
+  <AddAction>Y</AddAction>
+  <Fields>
+    <Field record="ZZ_SCM_SRCH_VW" name="BUSINESS_UNIT" type="DROPDOWN" required="Y" label="Business Unit" col="1" row="1"/>
+    <Field record="ZZ_SCM_SRCH_VW" name="ZZ_CONTRACT_ID" type="EDIT_BOX" required="N" label="Contract ID" col="1" row="2"/>
+    <Field record="ZZ_SCM_SRCH_VW" name="VENDOR_ID" type="EDIT_BOX" required="N" label="Vendor ID" col="1" row="3" prompt="VENDOR_LOOKUP"/>
+    <Field record="ZZ_SCM_SRCH_VW" name="ZZ_CNTRCT_STATUS" type="DROPDOWN" required="N" label="Status" col="1" row="4" default="ACT"/>
+    <Field record="ZZ_SCM_SRCH_VW" name="ZZ_CNTRCT_TYPE" type="DROPDOWN" required="N" label="Type" col="2" row="1"/>
+    <Field record="ZZ_SCM_SRCH_VW" name="ZZ_START_DT" type="DATE" required="N" label="Start Date From" col="2" row="2"/>
+    <Field record="ZZ_SCM_SRCH_VW" name="ZZ_END_DT" type="DATE" required="N" label="End Date To" col="2" row="3"/>
+  </Fields>
+</Page>

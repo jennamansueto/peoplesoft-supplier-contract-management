@@ -1,0 +1,31 @@
+<!--
+  Service Operation: ZZ_SCM_SMTP_OUT
+  Type: Outbound / Synchronous
+  Description: Sends email notifications via SMTP connector
+  
+  Node: SMTP_NOTIFY
+  Connector: SMTPTARGET
+  
+  Used by: ZZ_SCM_NOTIF App Engine (batch notification sender)
+  
+  Created: IMFSD-1050 (2018-05)
+  Modified: IMFSD-4380 (2024-01) - increased timeout to 30s
+-->
+<ServiceOperation>
+  <ServiceOperationName>ZZ_SCM_SMTP_OUT</ServiceOperationName>
+  <ServiceOperationType>SYNC</ServiceOperationType>
+  <Direction>OUTBOUND</Direction>
+  <Description>SCM Email Notification Dispatch</Description>
+  <RoutingType>EXTERNAL</RoutingType>
+  <QueueName>ZZ_SCM_NOTIF_Q</QueueName>
+  <Node>
+    <NodeName>SMTP_NOTIFY</NodeName>
+    <ConnectorID>SMTPTARGET</ConnectorID>
+    <Properties>
+      <Property name="SendUncompressed">Y</Property>
+      <Property name="Timeout">30000</Property>
+    </Properties>
+  </Node>
+  <MessageVersion>VERSION_1</MessageVersion>
+  <Active>Y</Active>
+</ServiceOperation>

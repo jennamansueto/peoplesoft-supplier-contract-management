@@ -1,0 +1,169 @@
+/**********************************************************************
+ * Application Package: ZZ_SCM_APP:BudgetIntegration
+ * Class:   CommitmentPost
+ * 
+ * Posts and reverses encumbrances to the KK (Commitment Control) ledger.
+ * Called when contracts are activated or cancelled.
+ *
+ * This creates pre-encumbrance journal entries in the KK ledger,
+ * which reduces available budget for the specified chartfields.
+ *
+ * History:
+ *   2022-09-15  jchen     IMFSD-3102  Initial creation
+ *   2023-02-10  jchen     IMFSD-3320  Partial reversal on amendments
+ *   2024-05-01  jchen     IMFSD-4600  Added error recovery
+ **********************************************************************/
+
+class CommitmentPost
+   method CommitmentPost();
+   method PostEncumbrance(&bu As string, &contractId As string, &tranId As string out) Returns boolean;
+   method ReverseEncumbrance(&bu As string, &contractId As string, &origTranId As string) Returns boolean;
+   method PostAmendmentDelta(&bu As string, &contractId As string, &amendSeq As number) Returns boolean;
+   method GetLastError() Returns string;
+   
+private
+   instance string &m_LastError;
+   
+   method generateTranId() Returns string;
+   method insertKKJournal(&bu As string, &account As string, &deptId As string, &fund As string, &amount As number, &tranId As string, &action As string) Returns boolean;
+end-class;
+
+method CommitmentPost
+   %This.&m_LastError = "";
+end-method;
+
+method PostEncumbrance
+   /+ &bu as String, &contractId as String, &tranId as String out +/
+   /+ Returns Boolean +/
+   
+   %This.&m_LastError = "";
+   
+   /* Generate unique transaction ID for this encumbrance */
+   &tranId = %This.generateTranId();
+   
+   Local SQL &sqlLines;
+   Local string &sBUGL, &sAccount, &sDeptId, &sFund;
+   Local number &nLineAmt, &nLineNbr;
+   Local boolean &bSuccess = True;
+   
+   &sqlLines = CreateSQL("SELECT ZZ_LINE_NBR, ZZ_LINE_AMT, BUSINESS_UNIT_GL, ACCOUNT, DEPTID, FUND_CODE FROM PS_ZZ_SCM_LINES WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID = :2 AND ZZ_LINE_STATUS = 'ACT' AND ACCOUNT IS NOT NULL AND FUND_CODE IS NOT NULL", &bu, &contractId);
+   
+   While &sqlLines.Fetch(&nLineNbr, &nLineAmt, &sBUGL, &sAccount, &sDeptId, &sFund)
+      
+      Local boolean &bLineOk;
+      &bLineOk = %This.insertKKJournal(&sBUGL, &sAccount, &sDeptId, &sFund, &nLineAmt, &tranId, "ENCMBR");
+      
+      If Not &bLineOk Then
+         &bSuccess = False;
+         %This.&m_LastError = "Failed to post encumbrance for line " | String(&nLineNbr) | ": " | %This.&m_LastError;
+         /* IMFSD-4600: On failure, attempt to reverse any partial posts */
+         %This.ReverseEncumbrance(&bu, &contractId, &tranId);
+         Break;
+      End-If;
+      
+      /* Update line-level KK amount */
+      SQLExec("UPDATE PS_ZZ_SCM_LINES SET ZZ_KK_AMOUNT = :1 WHERE BUSINESS_UNIT = :2 AND ZZ_CONTRACT_ID = :3 AND ZZ_LINE_NBR = :4", &nLineAmt, &bu, &contractId, &nLineNbr);
+      
+   End-While;
+   &sqlLines.Close();
+   
+   Return &bSuccess;
+end-method;
+
+method ReverseEncumbrance
+   /+ &bu as String, &contractId as String, &origTranId as String +/
+   /+ Returns Boolean +/
+   
+   /* Reverse all journal entries for this transaction */
+   Local string &sRevTranId = %This.generateTranId();
+   Local boolean &bSuccess = True;
+   
+   Local SQL &sqlJrnl;
+   Local string &sBUGL, &sAccount, &sDeptId, &sFund;
+   Local number &nAmount;
+   
+   /* Read original postings and reverse each */
+   &sqlJrnl = CreateSQL("SELECT BUSINESS_UNIT, ACCOUNT, DEPTID, FUND_CODE, MONETARY_AMOUNT FROM PS_KK_ACTIVITY_LOG WHERE KK_TRAN_ID = :1", &origTranId);
+   
+   While &sqlJrnl.Fetch(&sBUGL, &sAccount, &sDeptId, &sFund, &nAmount)
+      Local boolean &bRevOk;
+      &bRevOk = %This.insertKKJournal(&sBUGL, &sAccount, &sDeptId, &sFund, 0 - &nAmount, &sRevTranId, "REVRSL");
+      If Not &bRevOk Then
+         &bSuccess = False;
+         /* Continue trying to reverse remaining lines even if one fails */
+      End-If;
+   End-While;
+   &sqlJrnl.Close();
+   
+   /* Reset KK amounts on contract lines */
+   SQLExec("UPDATE PS_ZZ_SCM_LINES SET ZZ_KK_AMOUNT = 0 WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID = :2", &bu, &contractId);
+   
+   Return &bSuccess;
+end-method;
+
+method PostAmendmentDelta
+   /+ &bu as String, &contractId as String, &amendSeq as Number +/
+   /+ Returns Boolean +/
+   
+   /* IMFSD-3320: When an amendment changes line amounts,
+    * post the delta (increase or decrease) to KK.
+    * Only handles amount changes - scope changes handled differently. */
+   
+   Local SQL &sqlDelta;
+   Local number &nLineNbr, &nPrevAmt, &nNewAmt, &nDelta;
+   Local string &sAction;
+   Local string &sTranId = %This.generateTranId();
+   
+   &sqlDelta = CreateSQL("SELECT AL.ZZ_LINE_NBR, AL.ZZ_PREV_LINE_AMT, AL.ZZ_NEW_LINE_AMT FROM PS_ZZ_SCM_AMDLN AL WHERE AL.BUSINESS_UNIT = :1 AND AL.ZZ_CONTRACT_ID = :2 AND AL.ZZ_AMEND_SEQ = :3 AND AL.ZZ_AMDLN_ACTION IN ('CHG', 'ADD')", &bu, &contractId, &amendSeq);
+   
+   While &sqlDelta.Fetch(&nLineNbr, &nPrevAmt, &nNewAmt)
+      &nDelta = &nNewAmt - &nPrevAmt;
+      
+      If &nDelta <> 0 Then
+         /* Get chartfields for this line */
+         Local string &sBUGL, &sAccount, &sDeptId, &sFund;
+         SQLExec("SELECT BUSINESS_UNIT_GL, ACCOUNT, DEPTID, FUND_CODE FROM PS_ZZ_SCM_LINES WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID = :2 AND ZZ_LINE_NBR = :3", &bu, &contractId, &nLineNbr, &sBUGL, &sAccount, &sDeptId, &sFund);
+         
+         If All(&sAccount) And All(&sFund) Then
+            If &nDelta > 0 Then
+               &sAction = "ENCMBR";
+            Else
+               &sAction = "REVRSL";
+            End-If;
+            
+            %This.insertKKJournal(&sBUGL, &sAccount, &sDeptId, &sFund, &nDelta, &sTranId, &sAction);
+         End-If;
+      End-If;
+   End-While;
+   &sqlDelta.Close();
+   
+   Return True;
+end-method;
+
+method GetLastError
+   /+ Returns String +/
+   Return %This.&m_LastError;
+end-method;
+
+/* --- Private --- */
+
+method generateTranId
+   /+ Returns String +/
+   Local string &sId;
+   /* Format: ZSCM + YYYYMMDD + sequence */
+   SQLExec("SELECT 'ZSCM' || TO_CHAR(SYSDATE, 'YYYYMMDD') || LPAD(ZZ_SCM_AUDIT_SEQ.NEXTVAL, 8, '0') FROM DUAL", &sId);
+   Return &sId;
+end-method;
+
+method insertKKJournal
+   /+ &bu as String, &account as String, &deptId as String, &fund as String, &amount as Number, &tranId as String, &action as String +/
+   /+ Returns Boolean +/
+   
+   try
+      SQLExec("INSERT INTO PS_KK_ACTIVITY_LOG (BUSINESS_UNIT, ACCOUNT, DEPTID, FUND_CODE, MONETARY_AMOUNT, KK_TRAN_ID, KK_TRAN_DT, KK_TRAN_TYPE, PROCESS_INSTANCE, OPRID) VALUES (:1, :2, :3, :4, :5, :6, %DateIn(:7), :8, 0, :9)", &bu, &account, &deptId, &fund, &amount, &tranId, %Date, &action, %OperatorId);
+      Return True;
+   catch Exception &ex
+      %This.&m_LastError = "KK journal insert failed: " | &ex.ToString();
+      Return False;
+   end-try;
+end-method;

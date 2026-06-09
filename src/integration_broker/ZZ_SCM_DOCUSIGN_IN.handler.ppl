@@ -1,0 +1,43 @@
+/**********************************************************************
+ * Integration Broker Service Operation Handler
+ * Service:  ZZ_SCM_DOCUSIGN_IN (Inbound Webhook)
+ * Type:     Asynchronous One-Way
+ * 
+ * Receives DocuSign Connect webhook events when e-signature envelope
+ * status changes (sent, completed, declined, voided).
+ *
+ * History:
+ *   2023-11-22  mbartlett  IMFSD-4201  Initial
+ **********************************************************************/
+
+import ZZ_SCM_APP:ESignature:DocuSignAdapter;
+import ZZ_SCM_APP:Utilities:Logger;
+
+Local ZZ_SCM_APP:Utilities:Logger &log;
+&log = create ZZ_SCM_APP:Utilities:Logger("ZZ_SCM_DOCUSIGN_IN");
+
+Local Message &msg = %IntBroker.GetMessage();
+Local XmlDoc &xmlEvent = &msg.GetXmlDoc();
+
+If &xmlEvent = Null Then
+   &log.Error("Received null XML from DocuSign webhook");
+   Return;
+End-If;
+
+&log.Info("DocuSign webhook received");
+
+/* Delegate processing to the adapter class */
+Local ZZ_SCM_APP:ESignature:DocuSignAdapter &oAdapter;
+&oAdapter = create ZZ_SCM_APP:ESignature:DocuSignAdapter();
+
+Local boolean &bProcessed;
+&bProcessed = &oAdapter.HandleWebhookEvent(&xmlEvent);
+
+If &bProcessed Then
+   &log.Info("DocuSign webhook processed successfully");
+   CommitWork();
+Else
+   &log.Error("DocuSign webhook processing failed");
+   /* Don't rollback - let it commit whatever partial updates happened
+    * The recon job will catch any inconsistencies */
+End-If;

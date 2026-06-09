@@ -1,0 +1,36 @@
+<!--
+  Page: ZZ_SCM_RELEASE_ENTRY
+  Component: ZZ_SCM_RELEASE
+  Description: Release / Call-Off Entry Page
+  
+  Used to create releases (purchase orders) against blanket/open contracts.
+  
+  Created: IMFSD-1540 (2019-06)
+  Modified: IMFSD-2819 (2020-09) - added PO cross-reference
+-->
+<Page name="ZZ_SCM_RELEASE_ENTRY" type="STANDARD">
+  <Title>Contract Release Entry</Title>
+  <PrimaryRecord>ZZ_SCM_RELEASE</PrimaryRecord>
+  
+  <GroupBox name="GB_CNTRCT_INFO" label="Contract Information" displayOnly="Y">
+    <Field record="ZZ_SCM_RELEASE" name="ZZ_CONTRACT_ID" label="Contract" displayOnly="Y"/>
+    <Field record="ZZ_SCM_REL_WRK" name="VENDOR_NAME" label="Vendor" displayOnly="Y"/>
+    <Field record="ZZ_SCM_REL_WRK" name="ZZ_REMAINING_AMT" label="Remaining Amount" displayOnly="Y"/>
+  </GroupBox>
+  
+  <GroupBox name="GB_RELEASE" label="Release Details">
+    <Field record="ZZ_SCM_RELEASE" name="ZZ_RELEASE_NBR" label="Release #" displayOnly="Y"/>
+    <Field record="ZZ_SCM_RELEASE" name="ZZ_RELEASE_DT" type="DATE" label="Release Date"/>
+    <Field record="ZZ_SCM_RELEASE" name="ZZ_RELEASE_AMT" label="Amount"/>
+    <Field record="ZZ_SCM_RELEASE" name="CURRENCY_CD" type="DROPDOWN" label="Currency"/>
+    <Field record="ZZ_SCM_RELEASE" name="ZZ_LINE_NBR" label="Contract Line" prompt="ZZ_SCM_LINE_PROMPT"/>
+    <Field record="ZZ_SCM_RELEASE" name="ZZ_RELEASE_STATUS" type="DROPDOWN" label="Status"/>
+    <Field record="ZZ_SCM_RELEASE" name="REQUESTOR_ID" label="Requestor"/>
+  </GroupBox>
+  
+  <GroupBox name="GB_PO_REF" label="PO Cross-Reference">
+    <!-- IMFSD-2819: Links release to PO in PS Purchasing -->
+    <Field record="ZZ_SCM_RELEASE" name="BUSINESS_UNIT_PO" label="PO Business Unit"/>
+    <Field record="ZZ_SCM_RELEASE" name="PO_ID" label="PO Number"/>
+  </GroupBox>
+</Page>

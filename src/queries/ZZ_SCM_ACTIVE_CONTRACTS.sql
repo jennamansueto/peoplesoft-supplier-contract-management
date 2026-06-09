@@ -1,0 +1,36 @@
+-- PS Query: ZZ_SCM_ACTIVE_CONTRACTS
+-- Description: Active contracts with vendor details and consumption summary
+-- Created: 2018-06  IMFSD-1100
+-- Modified: 2022-10 IMFSD-3150 - added budget status
+-- Used by: Procurement team for weekly status reviews
+-- Access: All users with ZZ_SCM_RPT role
+
+SELECT 
+    C.BUSINESS_UNIT,
+    C.ZZ_CONTRACT_ID,
+    V.NAME1 AS VENDOR_NAME,
+    C.DESCR254 AS DESCRIPTION,
+    C.ZZ_CNTRCT_TYPE,
+    C.CURRENCY_CD,
+    C.ZZ_TOTAL_AMT,
+    C.ZZ_CONSUMED_AMT,
+    CASE WHEN C.ZZ_TOTAL_AMT > 0 
+         THEN ROUND((C.ZZ_CONSUMED_AMT / C.ZZ_TOTAL_AMT) * 100, 1)
+         ELSE 0 END AS PCT_CONSUMED,
+    C.ZZ_START_DT,
+    C.ZZ_END_DT,
+    C.ZZ_END_DT - SYSDATE AS DAYS_REMAINING,
+    C.ZZ_AUTO_RENEW_FLG,
+    C.ZZ_BUDGET_STATUS,
+    C.ZZ_APPROVAL_PATH,
+    C.LASTUPDOPRID AS LAST_UPDATED_BY,
+    C.LASTUPDDTTM AS LAST_UPDATED
+FROM PS_ZZ_SCM_CNTRCT C
+    JOIN PS_VENDOR V ON V.SETID = C.SETID AND V.VENDOR_ID = C.VENDOR_ID
+WHERE C.ZZ_CNTRCT_STATUS = 'ACT'
+    AND C.EFFDT = (SELECT MAX(B.EFFDT) 
+                   FROM PS_ZZ_SCM_CNTRCT B 
+                   WHERE B.BUSINESS_UNIT = C.BUSINESS_UNIT 
+                   AND B.ZZ_CONTRACT_ID = C.ZZ_CONTRACT_ID 
+                   AND B.EFFDT <= SYSDATE)
+ORDER BY C.ZZ_END_DT ASC, C.BUSINESS_UNIT

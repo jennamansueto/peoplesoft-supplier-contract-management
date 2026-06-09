@@ -1,0 +1,138 @@
+/**********************************************************************
+ * Application Package: ZZ_SCM_APP:Utilities
+ * Class:   CurrencyConverter
+ * 
+ * Exchange rate lookups from PS currency tables.
+ * Uses RT_RATE_TBL (standard PeopleSoft exchange rate table).
+ *
+ * Rate types used:
+ *   OFFCL - Official/midmarket rate (default)
+ *   BUDGT - Budget rate (for planning)
+ *   CONTRCT - Contracted rate (locked on contract)
+ *
+ * History:
+ *   2018-05-15  rkrishna  IMFSD-1050  Initial
+ *   2021-08-20  jchen     IMFSD-2401  Added triangulation for exotic pairs
+ *   2022-11-01  jchen     IMFSD-3200  Added inverse rate fallback
+ **********************************************************************/
+
+class CurrencyConverter
+   method CurrencyConverter();
+   method Convert(&amount As number, &fromCurr As string, &toCurr As string, &asOfDate As date, &rateType As string) Returns number;
+   method GetRate(&fromCurr As string, &toCurr As string, &asOfDate As date, &rateType As string) Returns number;
+   method GetLastError() Returns string;
+   
+private
+   instance string &m_lastError;
+   
+   method lookupDirectRate(&fromCurr As string, &toCurr As string, &asOfDate As date, &rateType As string) Returns number;
+   method lookupInverseRate(&fromCurr As string, &toCurr As string, &asOfDate As date, &rateType As string) Returns number;
+   method triangulateViaUSD(&fromCurr As string, &toCurr As string, &asOfDate As date, &rateType As string) Returns number;
+end-class;
+
+method CurrencyConverter
+   %This.&m_lastError = "";
+end-method;
+
+method Convert
+   /+ &amount as Number, &fromCurr as String, &toCurr as String, &asOfDate as Date, &rateType as String +/
+   /+ Returns Number +/
+   
+   If &fromCurr = &toCurr Then
+      Return &amount;
+   End-If;
+   
+   Local number &nRate = %This.GetRate(&fromCurr, &toCurr, &asOfDate, &rateType);
+   
+   If &nRate <= 0 Then
+      Return 0; /* Caller should check GetLastError() */
+   End-If;
+   
+   Return Round(&amount * &nRate, 3);
+end-method;
+
+method GetRate
+   /+ &fromCurr as String, &toCurr as String, &asOfDate as Date, &rateType as String +/
+   /+ Returns Number +/
+   
+   %This.&m_lastError = "";
+   
+   /* Try direct rate first */
+   Local number &nRate = %This.lookupDirectRate(&fromCurr, &toCurr, &asOfDate, &rateType);
+   
+   If &nRate > 0 Then
+      Return &nRate;
+   End-If;
+   
+   /* Try inverse (IMFSD-3200) */
+   &nRate = %This.lookupInverseRate(&fromCurr, &toCurr, &asOfDate, &rateType);
+   
+   If &nRate > 0 Then
+      Return &nRate;
+   End-If;
+   
+   /* Try triangulation via USD (IMFSD-2401) */
+   If &fromCurr <> "USD" And &toCurr <> "USD" Then
+      &nRate = %This.triangulateViaUSD(&fromCurr, &toCurr, &asOfDate, &rateType);
+      If &nRate > 0 Then
+         Return &nRate;
+      End-If;
+   End-If;
+   
+   %This.&m_lastError = "No exchange rate found for " | &fromCurr | " -> " | &toCurr | " on " | String(&asOfDate) | " (type: " | &rateType | ")";
+   Return 0;
+end-method;
+
+method GetLastError
+   /+ Returns String +/
+   Return %This.&m_lastError;
+end-method;
+
+/* --- Private --- */
+
+method lookupDirectRate
+   /+ &fromCurr as String, &toCurr as String, &asOfDate as Date, &rateType as String +/
+   /+ Returns Number +/
+   
+   Local number &nRate;
+   SQLExec("SELECT RATE_MULT FROM PS_RT_RATE_TBL WHERE FROM_CUR = :1 AND TO_CUR = :2 AND RT_TYPE = :3 AND EFFDT = (SELECT MAX(EFFDT) FROM PS_RT_RATE_TBL WHERE FROM_CUR = :4 AND TO_CUR = :5 AND RT_TYPE = :6 AND EFFDT <= %DateIn(:7))", &fromCurr, &toCurr, &rateType, &fromCurr, &toCurr, &rateType, &asOfDate, &nRate);
+   
+   Return &nRate;
+end-method;
+
+method lookupInverseRate
+   /+ &fromCurr as String, &toCurr as String, &asOfDate as Date, &rateType as String +/
+   /+ Returns Number +/
+   
+   /* If we have TO->FROM, invert it */
+   Local number &nInverse;
+   &nInverse = %This.lookupDirectRate(&toCurr, &fromCurr, &asOfDate, &rateType);
+   
+   If &nInverse > 0 Then
+      Return Round(1 / &nInverse, 8);
+   End-If;
+   
+   Return 0;
+end-method;
+
+method triangulateViaUSD
+   /+ &fromCurr as String, &toCurr as String, &asOfDate as Date, &rateType as String +/
+   /+ Returns Number +/
+   
+   /* Convert FROM -> USD -> TO */
+   Local number &nFromToUSD = %This.lookupDirectRate(&fromCurr, "USD", &asOfDate, &rateType);
+   If &nFromToUSD <= 0 Then
+      &nFromToUSD = %This.lookupInverseRate(&fromCurr, "USD", &asOfDate, &rateType);
+   End-If;
+   
+   Local number &nUSDToTo = %This.lookupDirectRate("USD", &toCurr, &asOfDate, &rateType);
+   If &nUSDToTo <= 0 Then
+      &nUSDToTo = %This.lookupInverseRate("USD", &toCurr, &asOfDate, &rateType);
+   End-If;
+   
+   If &nFromToUSD > 0 And &nUSDToTo > 0 Then
+      Return Round(&nFromToUSD * &nUSDToTo, 8);
+   End-If;
+   
+   Return 0;
+end-method;

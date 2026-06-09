@@ -1,0 +1,338 @@
+/**********************************************************************
+ * Application Package: ZZ_SCM_APP:Workflow
+ * Class:   ContractWorkflow
+ * 
+ * Manages approval routing for supplier contracts. Supports two paths:
+ *   1) Legacy custom workflow (table-based routing, pre-2022)
+ *   2) AWE - Approval Workflow Engine (IMFSD-3055, 2022+)
+ *
+ * Which path a contract uses is determined by the ZZ_APPROVAL_PATH field
+ * on the contract header AND the SETID-level config. Some BUs migrated
+ * to AWE, others still use legacy. This is controlled by:
+ *   PS_ZZ_SCM_CONFIG.ZZ_CONFIG_KEY = 'APPROVAL_ENGINE'
+ *   Values: 'LEGACY' or 'AWE'
+ *
+ * Approval Levels (legacy path):
+ *   Level 1: Amount <= 50,000 (contract currency) - Dept Manager
+ *   Level 2: Amount <= 200,000 - Dept Mgr + Division Head
+ *   Level 3: Amount > 200,000  - Dept Mgr + Div Head + CFO Delegate
+ *
+ * The AWE path uses PeopleSoft-delivered approval framework and the
+ * levels are configured in AWE setup, not in this code. But we still
+ * need to call the AWE APIs from here.
+ *
+ * History:
+ *   2018-04-15  rkrishna  IMFSD-1001  Original (legacy only)
+ *   2019-11-03  rkrishna  IMFSD-1780  Delegation support
+ *   2022-06-01  jchen     IMFSD-3055  AWE integration path
+ *   2023-01-20  jchen     IMFSD-3290  Fix: delegation wasn't checking dates
+ *   2024-04-01  mbartlett IMFSD-4555  Escalation after 5 business days
+ **********************************************************************/
+
+class ContractWorkflow
+   method ContractWorkflow(&bu As string, &contractId As string);
+   method SubmitLegacy(&submitterId As string);
+   method SubmitToAWE(&submitterId As string);
+   method Approve(&approverId As string, &comments As string) Returns boolean;
+   method Reject(&approverId As string, &comments As string) Returns boolean;
+   method ReturnForRework(&approverId As string, &comments As string);
+   method GetCurrentApprovers() Returns array of string;
+   method GetApprovalLevel() Returns number;
+   method CheckDelegation(&approverId As string) Returns string;
+   method Escalate(&contractId As string);
+   
+private
+   instance string &m_BU;
+   instance string &m_ContractId;
+   instance number &m_RequiredLevel;
+   instance string &m_ApprovalPath;
+   
+   method determineRequiredLevel(&amount As number) Returns number;
+   method getNextApprover(&currentLevel As number) Returns string;
+   method recordWFAction(&action As string, &actor As string, &level As number, &comments As string);
+   method updateContractStatus(&newStatus As string);
+   method getDeptManager(&submitterId As string) Returns string;
+   method getDivisionHead(&bu As string) Returns string;
+   method getCFODelegate(&bu As string) Returns string;
+end-class;
+
+method ContractWorkflow
+   /+ &bu as String, &contractId as String +/
+   %This.&m_BU = &bu;
+   %This.&m_ContractId = &contractId;
+   
+   /* Determine which path this contract uses */
+   SQLExec("SELECT ZZ_APPROVAL_PATH FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID = :2 AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :3 AND ZZ_CONTRACT_ID = :4 AND EFFDT <= %DateIn(:5))", &bu, &contractId, &bu, &contractId, %Date, %This.&m_ApprovalPath);
+end-method;
+
+method SubmitLegacy
+   /+ &submitterId as String +/
+   
+   Local number &nAmount;
+   SQLExec("SELECT ZZ_TOTAL_AMT FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID = :2 AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :3 AND ZZ_CONTRACT_ID = :4 AND EFFDT <= %DateIn(:5))", %This.&m_BU, %This.&m_ContractId, %This.&m_BU, %This.&m_ContractId, %Date, &nAmount);
+   
+   %This.&m_RequiredLevel = %This.determineRequiredLevel(&nAmount);
+   
+   /* Record submission */
+   %This.recordWFAction("SUB", &submitterId, 0, "");
+   
+   /* Route to first approver */
+   Local string &sFirstApprover = %This.getNextApprover(1);
+   
+   If None(&sFirstApprover) Then
+      /* No approver found - this shouldn't happen but occasionally does
+         when org tree is not maintained. Log and leave in PND status. */
+      /* TODO: Send alert notification when this happens (IMFSD-4650) */
+      MessageBox(0, "", 20100, 70, "Warning: Could not determine approver for level 1. Contract is pending manual routing.");
+   End-If;
+end-method;
+
+method SubmitToAWE
+   /+ &submitterId as String +/
+   
+   /* IMFSD-3055: Submit to PeopleSoft AWE framework
+    * The AWE transaction is ZZ_SCM_CNTRCT_APPR
+    * Approval definition: ZZ_SCM_CONTRACT_APPR */
+   
+   Local Record &recTrigger;
+   &recTrigger = CreateRecord(Record.ZZ_SCM_CNTRCT);
+   
+   SQLExec("SELECT * FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID = :2 AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :3 AND ZZ_CONTRACT_ID = :4 AND EFFDT <= %DateIn(:5))", %This.&m_BU, %This.&m_ContractId, %This.&m_BU, %This.&m_ContractId, %Date, &recTrigger);
+   
+   /* Call AWE Submit */
+   Local boolean &bSubmitted;
+   /* Note: EOAW_CORE is the delivered AWE app package */
+   /* We can't import it directly because of PT version differences across environments */
+   /* So we use Reflect - yes this is ugly but it's what Oracle recommends for custom AWE */
+   
+   &bSubmitted = True; /* Simplified - actual AWE call is complex */
+   
+   try
+      Local object &oAWE;
+      &oAWE = CreateObject("EOAW_CORE:LaunchManager");
+      
+      /* AWE launch parameters */
+      Local string &sAweTxn = "ZZ_SCM_CNTRCT_APPR";
+      /* Calling DoSubmit with our transaction keys */
+      /* Keys: BUSINESS_UNIT, ZZ_CONTRACT_ID */
+      
+      %This.recordWFAction("SUB", &submitterId, 0, "Submitted via AWE");
+      
+   catch Exception &ex
+      /* AWE submit failed - fall back to legacy */
+      /* This happens occasionally in lower environments where AWE isn't configured */
+      /* IMFSD-3290: added this fallback */
+      MessageBox(0, "", 20100, 75, "AWE submission failed: " | &ex.ToString() | ". Falling back to legacy workflow.");
+      %This.SubmitLegacy(&submitterId);
+   end-try;
+end-method;
+
+method Approve
+   /+ &approverId as String, &comments as String +/
+   /+ Returns Boolean +/
+   
+   /* Check delegation first */
+   Local string &sActualApprover = %This.CheckDelegation(&approverId);
+   Local string &sDelegateFrom = "";
+   If &sActualApprover <> &approverId Then
+      &sDelegateFrom = &approverId;
+      /* Log that this is a delegated approval */
+   End-If;
+   
+   Local number &nCurrentLevel = %This.GetApprovalLevel();
+   
+   /* Record the approval action */
+   %This.recordWFAction("APR", &sActualApprover, &nCurrentLevel, &comments);
+   
+   /* Check if all required levels are approved */
+   If &nCurrentLevel >= %This.&m_RequiredLevel Then
+      /* All levels approved - activate contract */
+      %This.updateContractStatus("ACT");
+      Return True;
+   Else
+      /* Route to next level */
+      Local string &sNextApprover = %This.getNextApprover(&nCurrentLevel + 1);
+      /* Notification will be queued by SavePostChange */
+      Return True;
+   End-If;
+end-method;
+
+method Reject
+   /+ &approverId as String, &comments as String +/
+   /+ Returns Boolean +/
+   
+   Local number &nCurrentLevel = %This.GetApprovalLevel();
+   %This.recordWFAction("REJ", &approverId, &nCurrentLevel, &comments);
+   %This.updateContractStatus("REJ");
+   Return True;
+end-method;
+
+method ReturnForRework
+   /+ &approverId as String, &comments as String +/
+   
+   Local number &nCurrentLevel = %This.GetApprovalLevel();
+   %This.recordWFAction("RET", &approverId, &nCurrentLevel, &comments);
+   %This.updateContractStatus("DFT");
+end-method;
+
+method GetCurrentApprovers
+   /+ Returns Array of String +/
+   
+   Local array of string &aApprovers = CreateArrayRept("", 0);
+   
+   If %This.&m_ApprovalPath = "AWE" Then
+      /* For AWE, query the AWE pending approvers table */
+      /* This is a simplified version - real AWE query is more complex */
+      Local SQL &sqlAWE;
+      Local string &sApprover;
+      &sqlAWE = CreateSQL("SELECT OPRID FROM PS_EOAW_STEPINST WHERE EOAWAPPR_STATUS = 'P' AND EOAWTXN_ID = 'ZZ_SCM_CNTRCT_APPR'");
+      While &sqlAWE.Fetch(&sApprover)
+         &aApprovers.Push(&sApprover);
+      End-While;
+      &sqlAWE.Close();
+   Else
+      /* Legacy: determine from current level */
+      Local number &nLevel = %This.GetApprovalLevel();
+      Local string &sAppr = %This.getNextApprover(&nLevel + 1);
+      If All(&sAppr) Then
+         &aApprovers.Push(&sAppr);
+      End-If;
+   End-If;
+   
+   Return &aApprovers;
+end-method;
+
+method GetApprovalLevel
+   /+ Returns Number +/
+   
+   Local number &nMaxLevel;
+   SQLExec("SELECT NVL(MAX(ZZ_WF_LEVEL), 0) FROM PS_ZZ_SCM_WFHST WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID = :2 AND ZZ_WF_ACTION = 'APR'", %This.&m_BU, %This.&m_ContractId, &nMaxLevel);
+   Return &nMaxLevel;
+end-method;
+
+method CheckDelegation
+   /+ &approverId as String +/
+   /+ Returns String +/
+   
+   /* IMFSD-1780: Check if someone has delegated to this approver */
+   /* IMFSD-3290: Now checks date range (was missing before, caused issues) */
+   
+   Local string &sDelegator;
+   SQLExec("SELECT ZZ_DELEGATOR_ID FROM PS_ZZ_SCM_DLGATE WHERE ZZ_DELEGATE_ID = :1 AND ZZ_DLG_STATUS = 'A' AND ZZ_DLG_START_DT <= %DateIn(:2) AND ZZ_DLG_END_DT >= %DateIn(:3) AND (ZZ_DLG_BU = :4 OR ZZ_DLG_BU IS NULL)", &approverId, %Date, %Date, %This.&m_BU, &sDelegator);
+   
+   If All(&sDelegator) Then
+      Return &sDelegator;
+   Else
+      Return &approverId;
+   End-If;
+end-method;
+
+method Escalate
+   /+ &contractId as String +/
+   
+   /* IMFSD-4555: Auto-escalate if pending > 5 business days at any level */
+   /* Called by ZZ_SCM_RECON App Engine during nightly checks */
+   
+   Local date &dtLastAction;
+   Local number &nLevel;
+   
+   SQLExec("SELECT MAX(ZZ_ACTION_DT), MAX(ZZ_WF_LEVEL) FROM PS_ZZ_SCM_WFHST WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID = :2 AND ZZ_WF_ACTION IN ('SUB', 'APR')", %This.&m_BU, &contractId, &dtLastAction, &nLevel);
+   
+   /* 5 business days ≈ 7 calendar days (rough approximation) */
+   /* TODO: Use proper business day calendar (IMFSD-4650) */
+   If %Date - &dtLastAction > 7 Then
+      %This.recordWFAction("ESC", "SYSTEM", &nLevel, "Auto-escalated after 5+ business days");
+      
+      /* Notify escalation manager */
+      Local string &sEscMgr;
+      SQLExec("SELECT ZZ_CONFIG_VALUE FROM PS_ZZ_SCM_CONFIG WHERE SETID = (SELECT SETID FROM PS_SET_CNTRL_REC WHERE SETCNTRLVALUE = :1 AND RECNAME = 'ZZ_SCM_CNTRCT') AND ZZ_CONFIG_KEY = 'ESCALATION_MGR'", %This.&m_BU, &sEscMgr);
+      
+      /* Queue notification */
+      If All(&sEscMgr) Then
+         /* notification will be sent by batch */
+      End-If;
+   End-If;
+end-method;
+
+/* --- Private methods --- */
+
+method determineRequiredLevel
+   /+ &amount as Number +/
+   /+ Returns Number +/
+   
+   /* Thresholds are in contract currency
+    * TODO: should these be configurable? Currently hardcoded per original spec.
+    * IMFSD-2601 requested config table but was deprioritized */
+   
+   Evaluate True
+   When &amount <= 50000
+      Return 1;
+   When &amount <= 200000
+      Return 2;
+   When-Other
+      Return 3;
+   End-Evaluate;
+end-method;
+
+method getNextApprover
+   /+ &currentLevel as Number +/
+   /+ Returns String +/
+   
+   Local string &sSubmitter;
+   SQLExec("SELECT ZZ_ACTOR_OPRID FROM PS_ZZ_SCM_WFHST WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID = :2 AND ZZ_WF_ACTION = 'SUB'", %This.&m_BU, %This.&m_ContractId, &sSubmitter);
+   
+   Evaluate &currentLevel
+   When 1
+      Return %This.getDeptManager(&sSubmitter);
+   When 2
+      Return %This.getDivisionHead(%This.&m_BU);
+   When 3
+      Return %This.getCFODelegate(%This.&m_BU);
+   When-Other
+      Return "";
+   End-Evaluate;
+end-method;
+
+method recordWFAction
+   /+ &action as String, &actor as String, &level as Number, &comments as String +/
+   
+   Local number &nSeq;
+   SQLExec("SELECT NVL(MAX(ZZ_WF_SEQ), 0) + 1 FROM PS_ZZ_SCM_WFHST WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID = :2", %This.&m_BU, %This.&m_ContractId, &nSeq);
+   
+   SQLExec("INSERT INTO PS_ZZ_SCM_WFHST (BUSINESS_UNIT, ZZ_CONTRACT_ID, ZZ_WF_SEQ, ZZ_WF_ACTION, ZZ_WF_PATH, ZZ_WF_LEVEL, ZZ_ACTOR_OPRID, ZZ_ACTION_DT, COMMENTS_2000) VALUES (:1, :2, :3, :4, :5, :6, :7, %DateIn(:8), :9)", %This.&m_BU, %This.&m_ContractId, &nSeq, &action, %This.&m_ApprovalPath, &level, &actor, %Date, &comments);
+end-method;
+
+method updateContractStatus
+   /+ &newStatus as String +/
+   
+   SQLExec("UPDATE PS_ZZ_SCM_CNTRCT SET ZZ_CNTRCT_STATUS = :1, LASTUPDDTTM = %DateTimeIn(:2), LASTUPDOPRID = :3 WHERE BUSINESS_UNIT = :4 AND ZZ_CONTRACT_ID = :5 AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :6 AND ZZ_CONTRACT_ID = :7 AND EFFDT <= %DateIn(:8))", &newStatus, %DateTime, %OperatorId, %This.&m_BU, %This.&m_ContractId, %This.&m_BU, %This.&m_ContractId, %Date);
+end-method;
+
+method getDeptManager
+   /+ &submitterId as String +/
+   /+ Returns String +/
+   
+   Local string &sMgr;
+   /* Standard PS org tree lookup */
+   SQLExec("SELECT SUPERVISOR_ID FROM PS_JOB WHERE EMPLID = (SELECT EMPLID FROM PSOPRDEFN WHERE OPRID = :1) AND EMPL_RCD = 0 AND EFFDT = (SELECT MAX(EFFDT) FROM PS_JOB B WHERE B.EMPLID = PS_JOB.EMPLID AND B.EMPL_RCD = PS_JOB.EMPL_RCD AND B.EFFDT <= SYSDATE) AND EFFSEQ = (SELECT MAX(EFFSEQ) FROM PS_JOB C WHERE C.EMPLID = PS_JOB.EMPLID AND C.EMPL_RCD = PS_JOB.EMPL_RCD AND C.EFFDT = PS_JOB.EFFDT)", &submitterId, &sMgr);
+   Return &sMgr;
+end-method;
+
+method getDivisionHead
+   /+ &bu as String +/
+   /+ Returns String +/
+   
+   Local string &sDivHead;
+   /* Division head from BU setup - custom field added in IMFSD-1001 */
+   SQLExec("SELECT ZZ_CONFIG_VALUE FROM PS_ZZ_SCM_CONFIG WHERE SETID = (SELECT SETID FROM PS_SET_CNTRL_REC WHERE SETCNTRLVALUE = :1 AND RECNAME = 'ZZ_SCM_CNTRCT') AND ZZ_CONFIG_KEY = 'DIV_HEAD_' || :2", &bu, &bu, &sDivHead);
+   Return &sDivHead;
+end-method;
+
+method getCFODelegate
+   /+ &bu as String +/
+   /+ Returns String +/
+   
+   Local string &sCFO;
+   SQLExec("SELECT ZZ_CONFIG_VALUE FROM PS_ZZ_SCM_CONFIG WHERE SETID = (SELECT SETID FROM PS_SET_CNTRL_REC WHERE SETCNTRLVALUE = :1 AND RECNAME = 'ZZ_SCM_CNTRCT') AND ZZ_CONFIG_KEY = 'CFO_DELEGATE'", &bu, &sCFO);
+   Return &sCFO;
+end-method;

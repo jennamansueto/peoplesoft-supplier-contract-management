@@ -1,0 +1,68 @@
+/**********************************************************************
+ * Component: ZZ_SCM_CNTRCT
+ * Record.Field: ZZ_SCM_CNTRCT.ZZ_CNTRCT_STATUS
+ * Event:     FieldChange
+ * 
+ * Enforces valid status transitions.
+ * 
+ * RK 2018-04:   Original transitions
+ * JC 2022-01:   Added CAN transition rules (IMFSD-2890)
+ * MB 2023-11:   E-sign validation on ACT transition (IMFSD-4201)
+ **********************************************************************/
+
+Local string &sNew, &sPrior;
+Local boolean &bAllowed;
+
+&sNew = GetRecord(Record.ZZ_SCM_CNTRCT).ZZ_CNTRCT_STATUS.Value;
+&sPrior = GetRecord(Record.ZZ_SCM_CNTRCT).GetField(Field.ZZ_CNTRCT_STATUS).PriorValue;
+
+/* no-op on initial add */
+If None(&sPrior) Then
+   Return;
+End-If;
+
+&bAllowed = False;
+
+/* Valid transition matrix */
+Evaluate &sPrior
+When "DFT"
+   If &sNew = "PND" Or &sNew = "CAN" Then
+      &bAllowed = True;
+   End-If;
+When "PND"
+   If &sNew = "ACT" Or &sNew = "REJ" Or &sNew = "DFT" Or &sNew = "CAN" Then
+      &bAllowed = True;
+   End-If;
+   /* NOTE: PND → DFT is "return for rework" - added per IMFSD-1899 */
+When "ACT"
+   If &sNew = "EXP" Or &sNew = "CLS" Or &sNew = "CAN" Then
+      &bAllowed = True;
+   End-If;
+When "EXP"
+   If &sNew = "CLS" Or &sNew = "ACT" Then
+      /* ACT from EXP = renewal activation */
+      &bAllowed = True;
+   End-If;
+When "REJ"
+   If &sNew = "DFT" Then
+      &bAllowed = True;
+   End-If;
+When-Other
+   &bAllowed = False;
+End-Evaluate;
+
+If Not &bAllowed Then
+   Error MsgGet(20100, 30, "Invalid status transition from %1 to %2.", &sPrior, &sNew);
+   GetRecord(Record.ZZ_SCM_CNTRCT).ZZ_CNTRCT_STATUS.Value = &sPrior;
+End-If;
+
+/* Additional check: can't cancel a contract with active releases (IMFSD-2890) */
+If &sNew = "CAN" And &sPrior = "ACT" Then
+   Local number &nActiveReleases;
+   SQLExec("SELECT COUNT(*) FROM PS_ZZ_SCM_RELEASE WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID = :2 AND ZZ_RELEASE_STATUS = 'ACT'", GetRecord(Record.ZZ_SCM_CNTRCT).BUSINESS_UNIT.Value, GetRecord(Record.ZZ_SCM_CNTRCT).ZZ_CONTRACT_ID.Value, &nActiveReleases);
+   
+   If &nActiveReleases > 0 Then
+      Error MsgGet(20100, 31, "Cannot cancel contract with %1 active release(s). Close releases first.", &nActiveReleases);
+      GetRecord(Record.ZZ_SCM_CNTRCT).ZZ_CNTRCT_STATUS.Value = &sPrior;
+   End-If;
+End-If;

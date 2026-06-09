@@ -1,0 +1,79 @@
+/**********************************************************************
+ * Component: ZZ_SCM_RELEASE (Contract Release / Call-Off)
+ * Event:     SavePreChange
+ * 
+ * Validates releases against contract terms.
+ * 
+ * rkrishna 2019-06  IMFSD-1540  Original
+ * jchen    2020-03  IMFSD-1750  Added consumed amt update
+ * jchen    2022-11  IMFSD-3200  Cross-currency release validation
+ **********************************************************************/
+
+import ZZ_SCM_APP:Utilities:CurrencyConverter;
+import ZZ_SCM_APP:ContractValidation:Validator;
+
+Local Record &recRelease, &recCntrct;
+Local Rowset &rsReleases;
+Local number &nReleaseAmt, &nContractMax, &nTotalReleased;
+Local number &nConvertedAmt;
+Local string &sBU, &sContractId, &sReleaseCurr, &sContractCurr;
+Local integer &i;
+
+&recRelease = GetRecord(Record.ZZ_SCM_RELEASE);
+&sBU = &recRelease.BUSINESS_UNIT.Value;
+&sContractId = &recRelease.ZZ_CONTRACT_ID.Value;
+&nReleaseAmt = &recRelease.ZZ_RELEASE_AMT.Value;
+&sReleaseCurr = &recRelease.CURRENCY_CD.Value;
+
+/* Fetch parent contract info */
+SQLExec("SELECT ZZ_TOTAL_AMT, CURRENCY_CD, ZZ_CNTRCT_STATUS FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID = :2 AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :3 AND ZZ_CONTRACT_ID = :4 AND EFFDT <= %DateIn(:5))", &sBU, &sContractId, &sBU, &sContractId, %Date, &nContractMax, &sContractCurr, &recCntrctStatus);
+
+/* Contract must be active to create releases */
+Local string &recCntrctStatus;
+If &recCntrctStatus <> "ACT" Then
+   Error MsgGet(20100, 40, "Releases can only be created against active contracts. Current status: %1", &recCntrctStatus);
+End-If;
+
+/* Release amount must be positive */
+If &nReleaseAmt <= 0 Then
+   Error MsgGet(20100, 41, "Release amount must be greater than zero.");
+End-If;
+
+/* Cross-currency handling (IMFSD-3200) */
+/* If release currency differs from contract currency, convert for ceiling check */
+&nConvertedAmt = &nReleaseAmt;
+If &sReleaseCurr <> &sContractCurr Then
+   Local ZZ_SCM_APP:Utilities:CurrencyConverter &oCurr;
+   &oCurr = create ZZ_SCM_APP:Utilities:CurrencyConverter();
+   &nConvertedAmt = &oCurr.Convert(&nReleaseAmt, &sReleaseCurr, &sContractCurr, %Date, "OFFCL");
+   
+   If &nConvertedAmt <= 0 Then
+      Error MsgGet(20100, 42, "Currency conversion failed from %1 to %2. Check exchange rate setup.", &sReleaseCurr, &sContractCurr);
+   End-If;
+End-If;
+
+/* Sum existing releases to check ceiling */
+SQLExec("SELECT NVL(SUM(ZZ_RELEASE_AMT), 0) FROM PS_ZZ_SCM_RELEASE WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID = :2 AND ZZ_RELEASE_STATUS <> 'CAN' AND ZZ_RELEASE_NBR <> :3", &sBU, &sContractId, &recRelease.ZZ_RELEASE_NBR.Value, &nTotalReleased);
+
+/* TODO: this doesn't handle multi-currency releases properly - only checks
+   the raw amounts. Need to convert all releases to base currency. 
+   Tracked in IMFSD-4650 backlog but low priority since most BUs use single currency */
+&nTotalReleased = &nTotalReleased + &nConvertedAmt;
+
+/* Ceiling check - warn but don't block (some BUs allow over-release with approval) */
+If &nContractMax > 0 And &nTotalReleased > &nContractMax Then
+   /* Check config to see if over-release is hard-blocked */
+   Local string &sOverReleaseMode;
+   SQLExec("SELECT ZZ_CONFIG_VALUE FROM PS_ZZ_SCM_CONFIG WHERE SETID = (SELECT SETID FROM PS_SET_CNTRL_REC WHERE SETCNTRLVALUE = :1 AND RECNAME = 'ZZ_SCM_CNTRCT') AND ZZ_CONFIG_KEY = 'OVER_RELEASE_MODE' AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CONFIG WHERE ZZ_CONFIG_KEY = 'OVER_RELEASE_MODE' AND EFFDT <= %DateIn(:2))", &sBU, %Date, &sOverReleaseMode);
+   
+   If &sOverReleaseMode = "BLOCK" Then
+      Error MsgGet(20100, 43, "Release would exceed contract ceiling. Total: %1, Ceiling: %2", &nTotalReleased, &nContractMax);
+   Else
+      Warning MsgGet(20100, 44, "Warning: Release will exceed contract ceiling (%1 of %2). Requires additional approval.", &nTotalReleased, &nContractMax);
+   End-If;
+End-If;
+
+/* Update consumed amount on contract header */
+/* This is a bit of a hack - updating parent from child save event */
+/* Proper way would be CI or App Class but this works and has been stable since 2019 */
+SQLExec("UPDATE PS_ZZ_SCM_CNTRCT SET ZZ_CONSUMED_AMT = :1, LASTUPDDTTM = %DateTimeIn(:2), LASTUPDOPRID = :3 WHERE BUSINESS_UNIT = :4 AND ZZ_CONTRACT_ID = :5 AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :6 AND ZZ_CONTRACT_ID = :7 AND EFFDT <= %DateIn(:8))", &nTotalReleased, %DateTime, %OperatorId, &sBU, &sContractId, &sBU, &sContractId, %Date);

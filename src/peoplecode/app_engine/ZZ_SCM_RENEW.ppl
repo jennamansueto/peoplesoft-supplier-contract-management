@@ -1,0 +1,128 @@
+/**********************************************************************
+ * Application Engine: ZZ_SCM_RENEW
+ * Description: Auto-Renewal Batch Process
+ * 
+ * Finds contracts with auto-renew flag that are expiring within 
+ * the configured window, and generates renewal contracts.
+ *
+ * Run schedule: Nightly at 02:00 via Process Scheduler
+ * Run control: PS_ZZ_SCM_RUNCTRL with ZZ_PROCESS_TYPE = 'RENW'
+ *   - ZZ_DAYS_BEFORE_EXP: how many days before expiry to trigger (default 90)
+ *   - BUSINESS_UNIT: optional filter (blank = all BUs)
+ *
+ * App Engine Structure:
+ *   Section: MAIN
+ *     Step 01: INIT     - Read run control, validate (PeopleCode)
+ *     Step 02: FIND     - Identify contracts for renewal (SQL)
+ *     Step 03: PROCESS  - Process each renewal (PeopleCode)
+ *     Step 04: REPORT   - Generate summary (PeopleCode)
+ *
+ * History:
+ *   2019-07-15  rkrishna  IMFSD-1600  Initial
+ *   2020-03-01  rkrishna  IMFSD-1850  Line-level copy
+ *   2024-03-10  jchen     IMFSD-4520  Eligibility check integration
+ **********************************************************************/
+
+/* ================================================================
+ * Section: MAIN
+ * Step 01: INIT - Read run control parameters
+ * Action: PeopleCode
+ * ================================================================ */
+
+import ZZ_SCM_APP:Renewal:RenewalProcessor;
+import ZZ_SCM_APP:Utilities:Logger;
+
+Local ZZ_SCM_APP:Utilities:Logger &log;
+&log = create ZZ_SCM_APP:Utilities:Logger("ZZ_SCM_RENEW");
+&log.Info("Auto-renewal batch starting");
+
+/* Read run control */
+Local string &sOprid, &sRunCntl, &sBUFilter;
+Local number &nDaysBefore;
+
+&sOprid = ZZ_SCM_AET.OPRID.Value;
+&sRunCntl = ZZ_SCM_AET.RUN_CNTL_ID.Value;
+
+SQLExec("SELECT BUSINESS_UNIT, ZZ_DAYS_BEFORE_EXP FROM PS_ZZ_SCM_RUNCTRL WHERE OPRID = :1 AND RUN_CNTL_ID = :2", &sOprid, &sRunCntl, &sBUFilter, &nDaysBefore);
+
+If &nDaysBefore <= 0 Then
+   &nDaysBefore = 90; /* Default if not specified */
+End-If;
+
+&log.Info("Parameters: BU=" | &sBUFilter | ", DaysBefore=" | String(&nDaysBefore));
+
+/* Store in state record for next steps */
+ZZ_SCM_AET.ZZ_DAYS_BEFORE_EXP.Value = &nDaysBefore;
+ZZ_SCM_AET.BUSINESS_UNIT.Value = &sBUFilter;
+
+
+/* ================================================================
+ * Section: MAIN
+ * Step 02: FIND - Identify contracts for renewal
+ * Action: SQL
+ * 
+ * This step uses a SQL action to populate a temp table (AET)
+ * In a real PS AE, this would be a SQL step. Here we show the SQL:
+ *
+ * %InsertSelect(ZZ_SCM_RENEW_TAO, PS_ZZ_SCM_CNTRCT)
+ * SELECT BUSINESS_UNIT, ZZ_CONTRACT_ID
+ * FROM PS_ZZ_SCM_CNTRCT A
+ * WHERE A.ZZ_AUTO_RENEW_FLG = 'Y'
+ *   AND A.ZZ_CNTRCT_STATUS = 'ACT'
+ *   AND A.ZZ_END_DT BETWEEN %DateIn(%Bind(ZZ_SCM_AET.ZZ_DATE_FROM))
+ *       AND %DateIn(%Bind(ZZ_SCM_AET.ZZ_DATE_TO))
+ *   AND A.EFFDT = (SELECT MAX(B.EFFDT) FROM PS_ZZ_SCM_CNTRCT B
+ *       WHERE B.BUSINESS_UNIT = A.BUSINESS_UNIT
+ *       AND B.ZZ_CONTRACT_ID = A.ZZ_CONTRACT_ID
+ *       AND B.EFFDT <= %CurrentDateIn)
+ *   AND (%Bind(ZZ_SCM_AET.BUSINESS_UNIT) = ' '
+ *       OR A.BUSINESS_UNIT = %Bind(ZZ_SCM_AET.BUSINESS_UNIT))
+ *   AND NOT EXISTS (
+ *       SELECT 1 FROM PS_ZZ_SCM_CNTRCT C
+ *       WHERE C.ZZ_PARENT_CNTRCT = A.ZZ_CONTRACT_ID
+ *       AND C.BUSINESS_UNIT = A.BUSINESS_UNIT
+ *       AND C.ZZ_CNTRCT_STATUS NOT IN ('CAN', 'REJ')
+ *   )
+ * ================================================================ */
+
+
+/* ================================================================
+ * Section: MAIN
+ * Step 03: PROCESS - Process each renewal
+ * Action: PeopleCode
+ * ================================================================ */
+
+Local ZZ_SCM_APP:Renewal:RenewalProcessor &oRenew;
+&oRenew = create ZZ_SCM_APP:Renewal:RenewalProcessor();
+
+Local number &nProcessed;
+&nProcessed = &oRenew.ProcessBatchRenewals(&nDaysBefore);
+
+/* Store results in AET for reporting step */
+ZZ_SCM_AET.ZZ_TOTAL_PROCESSED.Value = &nProcessed;
+
+Local array of string &aErrors = &oRenew.GetRenewalErrors();
+If &aErrors.Len > 0 Then
+   Local integer &k;
+   For &k = 1 To &aErrors.Len
+      &log.Error("Renewal error: " | &aErrors[&k]);
+   End-For;
+End-If;
+
+CommitWork();
+
+
+/* ================================================================
+ * Section: MAIN
+ * Step 04: REPORT - Generate summary
+ * Action: PeopleCode
+ * ================================================================ */
+
+&log.Info("===== ZZ_SCM_RENEW SUMMARY =====");
+&log.Info("Contracts renewed: " | String(ZZ_SCM_AET.ZZ_TOTAL_PROCESSED.Value));
+&log.Info("Errors: " | String(&aErrors.Len));
+&log.Info("Process Instance: " | String(%ProcessInstance));
+&log.Info("================================");
+
+/* Write to process monitor message log */
+MessageBox(0, "", 0, 0, "ZZ_SCM_RENEW complete. Renewed: " | String(ZZ_SCM_AET.ZZ_TOTAL_PROCESSED.Value) | ", Errors: " | String(&aErrors.Len));

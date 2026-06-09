@@ -1,0 +1,56 @@
+<!--
+  Page: ZZ_SCM_APPR_WRKLT
+  Component: ZZ_SCM_APPR_WRKLT
+  Description: Approval Worklist Page
+  
+  Displays contracts pending the current user's approval.
+  Supports both Legacy and AWE workflow paths.
+  
+  For AWE path: this page reads from the standard AWE worklist
+  tables and displays them alongside the legacy worklist.
+  
+  This is a bit confusing because a user might see contracts from
+  BOTH paths if some BUs use legacy and others use AWE. The header
+  shows which path each contract is using.
+  
+  Created: IMFSD-1001 (2018-04) - legacy worklist only
+  Modified: IMFSD-3055 (2022-06) - added AWE worklist integration
+  Modified: IMFSD-4380 (2024-01) - performance: added index hint
+-->
+<Page name="ZZ_SCM_APPR_WRKLT" type="STANDARD">
+  <Title>Contract Approval Worklist</Title>
+  
+  <GroupBox name="GB_FILTERS" label="Filters">
+    <Field record="ZZ_SCM_APPR_WRK" name="BUSINESS_UNIT" type="DROPDOWN" label="Business Unit"/>
+    <Field record="ZZ_SCM_APPR_WRK" name="ZZ_WF_PATH_FILTER" type="DROPDOWN" label="Workflow Path">
+      <Translate>
+        <Value code="ALL">All</Value>
+        <Value code="LEG">Legacy</Value>
+        <Value code="AWE">AWE</Value>
+      </Translate>
+    </Field>
+    <PushButton name="BTN_REFRESH" label="Refresh" action="FieldChange"/>
+  </GroupBox>
+  
+  <!-- Worklist grid - read-only, click row to open contract -->
+  <Grid name="GR_WORKLIST" record="ZZ_SCM_APPR_VW" label="Pending Approvals">
+    <Column name="ZZ_CONTRACT_ID" label="Contract" hyperlink="ZZ_SCM_CNTRCT"/>
+    <Column name="BUSINESS_UNIT" label="BU"/>
+    <Column name="VENDOR_NAME" label="Vendor"/>
+    <Column name="DESCR254" label="Description" width="30"/>
+    <Column name="ZZ_TOTAL_AMT" label="Amount"/>
+    <Column name="CURRENCY_CD" label="Curr"/>
+    <Column name="ZZ_WF_PATH" label="Path"/>
+    <Column name="ZZ_WF_LEVEL" label="Level"/>
+    <Column name="ZZ_SUBMITTED_DT" label="Submitted"/>
+    <Column name="ZZ_DAYS_PENDING" label="Days Pending"/>
+  </Grid>
+  
+  <!-- Action buttons for selected row -->
+  <GroupBox name="GB_ACTIONS" label="Actions">
+    <PushButton name="BTN_APPROVE" label="Approve" action="FieldChange"/>
+    <PushButton name="BTN_REJECT" label="Reject" action="FieldChange"/>
+    <PushButton name="BTN_RETURN" label="Return for Rework" action="FieldChange"/>
+    <Field record="ZZ_SCM_APPR_WRK" name="ZZ_ACTION_COMMENTS" type="LONG_EDIT_BOX" label="Comments"/>
+  </GroupBox>
+</Page>

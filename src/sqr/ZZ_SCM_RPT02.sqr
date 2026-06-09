@@ -1,0 +1,168 @@
+!***********************************************************************
+!  ZZ_SCM_RPT02.sqr - Expiring Contracts Report
+!  
+!  Lists contracts expiring within N days of the run date.
+!  Used by procurement to plan renewal/re-procurement activities.
+!
+!  Run control: PS_ZZ_SCM_RUNCTRL
+!    ZZ_DAYS_BEFORE_EXP = number of days to look ahead (default 90)
+!
+!  History:
+!    2018-07-01  R.Krishnamurthy  IMFSD-1150  Initial
+!    2019-08-01  R.Krishnamurthy  IMFSD-1650  Added auto-renew indicator
+!    2024-03-15  J.Chen           IMFSD-4520  Added renewal eligibility
+!***********************************************************************
+
+#include 'setenv.sqc'
+#include 'setup02.sqc'
+
+!***********************************************************************
+begin-setup
+  declare-layout default
+    paper-size = (11, 8.5)
+    orientation = landscape
+    left-margin = 0.5
+    top-margin  = 0.5
+  end-declare
+end-setup
+
+!***********************************************************************
+begin-heading 6
+  print 'Supplier Contract Management'        (1,1)   bold
+  print 'Expiring Contracts Report'            (2,1)   bold
+  print 'Expiry Window: '                      (3,1)
+  print #days_ahead                            (3,20)  edit 999
+  print ' days'                                (3,24)
+  print 'Run Date: '                           (1,120)
+  print $ReportDate                            (1,135)
+  print 'Page: '                               (2,120)
+  page-number                                  (2,130)
+  
+  print '='                                    (5,1,155) fill
+  print 'Contract ID'                          (6,1)    bold
+  print 'BU'                                   (6,18)   bold
+  print 'Vendor'                               (6,25)   bold
+  print 'Description'                          (6,50)   bold
+  print 'End Date'                             (6,82)   bold
+  print 'Days Left'                            (6,95)   bold
+  print 'Total Amt'                            (6,107)  bold
+  print 'Auto-Renew'                           (6,125)  bold
+  print 'Eligible?'                            (6,138)  bold
+end-heading
+
+!***********************************************************************
+begin-program
+  do Init-Report
+  do Get-Run-Control
+  do Process-Main
+  do Print-Summary
+end-program
+
+!***********************************************************************
+begin-procedure Init-Report
+  move 'ZZ_SCM_RPT02' to $ReportID
+  let $ReportDate = datetostr(datenow(), 'DD-MON-YYYY')
+  let #total = 0
+  let #auto_renew_count = 0
+  let #no_renew_count = 0
+end-procedure
+
+!***********************************************************************
+begin-procedure Get-Run-Control
+begin-select
+RC.BUSINESS_UNIT      &rcbu
+RC.ZZ_DAYS_BEFORE_EXP &rcdays
+
+  let $rc_bu = rtrim(&rcbu, ' ')
+  let #days_ahead = &rcdays
+  if #days_ahead = 0
+    let #days_ahead = 90
+  end-if
+
+FROM PS_ZZ_SCM_RUNCTRL RC
+WHERE RC.OPRID = $prcs_oprid
+  AND RC.RUN_CNTL_ID = $prcs_run_cntl_id
+end-select
+end-procedure
+
+!***********************************************************************
+begin-procedure Process-Main
+  let $cutoff_dt = datetostr(dateadd(datenow(), 'day', #days_ahead), 'YYYY-MM-DD')
+  let $today_str = datetostr(datenow(), 'YYYY-MM-DD')
+
+begin-select
+C.ZZ_CONTRACT_ID    &cid
+C.BUSINESS_UNIT     &cbu
+V.NAME1             &vname
+C.DESCR254          &cdesc
+C.ZZ_END_DT         &cend
+C.ZZ_TOTAL_AMT      &camt
+C.ZZ_AUTO_RENEW_FLG &cauto
+C.ZZ_RENEW_TERM_MTHS &cterm
+
+  let $desc_short = substr(&cdesc, 1, 30)
+  let $end_str = datetostr(&cend, 'DD-MON-YYYY')
+  
+  ! Calculate days remaining
+  let #days_remain = datediff(datenow(), &cend, 'day')
+  
+  print &cid                   (+1,1)
+  print &cbu                   (0,18)
+  print &vname                 (0,25,22)
+  print $desc_short            (0,50,30)
+  print $end_str               (0,82)
+  print #days_remain           (0,95)   edit 999
+  print &camt                  (0,107)  edit 99,999,999.99
+  
+  if &cauto = 'Y'
+    print 'Yes'                (0,125)
+    let #auto_renew_count = #auto_renew_count + 1
+    
+    ! Check renewal eligibility (IMFSD-4520)
+    if &cterm > 0
+      print 'Yes'              (0,138)
+    else
+      print 'No (term=0)'     (0,138)
+    end-if
+  else
+    print 'No'                 (0,125)
+    print '-'                  (0,138)
+    let #no_renew_count = #no_renew_count + 1
+  end-if
+  
+  let #total = #total + 1
+
+FROM PS_ZZ_SCM_CNTRCT C
+  JOIN PS_VENDOR V ON V.SETID = C.SETID AND V.VENDOR_ID = C.VENDOR_ID
+WHERE C.ZZ_CNTRCT_STATUS = 'ACT'
+  AND C.ZZ_END_DT IS NOT NULL
+  AND C.ZZ_END_DT <= TO_DATE($cutoff_dt, 'YYYY-MM-DD')
+  AND C.ZZ_END_DT >= TO_DATE($today_str, 'YYYY-MM-DD')
+  AND C.EFFDT = (SELECT MAX(B.EFFDT) FROM PS_ZZ_SCM_CNTRCT B
+      WHERE B.BUSINESS_UNIT = C.BUSINESS_UNIT
+      AND B.ZZ_CONTRACT_ID = C.ZZ_CONTRACT_ID
+      AND B.EFFDT <= SYSDATE)
+ORDER BY C.ZZ_END_DT, C.BUSINESS_UNIT
+end-select
+end-procedure
+
+!***********************************************************************
+begin-procedure Print-Summary
+  print ' '                    (+2,1)
+  print '='                    (+1,1,155) fill
+  print 'SUMMARY'              (+1,1) bold
+  print 'Total expiring: '     (+1,1)
+  print #total                 (0,20)  edit 9,999
+  print 'Auto-renew: '         (+1,1)
+  print #auto_renew_count      (0,20)  edit 9,999
+  print 'Manual action needed: ' (+1,1)
+  print #no_renew_count        (0,25)  edit 9,999
+  print '='                    (+1,1,155) fill
+end-procedure
+
+#include 'datetime.sqc'
+#include 'datemath.sqc'
+#include 'number.sqc'
+#include 'stdapi.sqc'
+#include 'prcsapi.sqc'
+#include 'prcsdef.sqc'

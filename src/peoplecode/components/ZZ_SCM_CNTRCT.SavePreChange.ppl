@@ -1,0 +1,146 @@
+/**********************************************************************
+ * Component: ZZ_SCM_CNTRCT (Supplier Contract)
+ * Event:     SavePreChange
+ * 
+ * Main validation before save. Delegates most logic to the Validator
+ * class but also has inline checks that predate the refactoring.
+ *
+ * History:
+ *   2018-04-01  rkrishna  IMFSD-1001  Initial version
+ *   2019-02-15  rkrishna  IMFSD-1320  Added release total check
+ *   2021-08-20  jchen     IMFSD-2401  Multi-line amendment validation
+ *   2022-09-10  jchen     IMFSD-3102  Budget check on status change
+ *   2023-04-05  mbartlett IMFSD-3501  Refactored to use Validator class
+ *   2023-11-22  mbartlett IMFSD-4201  E-signature validation
+ **********************************************************************/
+
+import ZZ_SCM_APP:ContractValidation:Validator;
+import ZZ_SCM_APP:BudgetIntegration:CommitmentCheck;
+import ZZ_SCM_APP:Utilities:Logger;
+
+Component Rowset &rsLines;
+Component Rowset &rsAmend;
+
+Local ZZ_SCM_APP:ContractValidation:Validator &oValidator;
+Local ZZ_SCM_APP:Utilities:Logger &oLog;
+Local Record &recCntrct;
+Local string &sBU, &sContractId, &sStatus, &sPriorStatus;
+Local number &nTotalAmt, &nLineSum;
+Local boolean &bValid;
+
+&oLog = create ZZ_SCM_APP:Utilities:Logger("ZZ_SCM_CNTRCT.SavePreChange");
+&oLog.Info("SavePreChange fired");
+
+&recCntrct = GetRecord(Record.ZZ_SCM_CNTRCT);
+&sBU = &recCntrct.BUSINESS_UNIT.Value;
+&sContractId = &recCntrct.ZZ_CONTRACT_ID.Value;
+&sStatus = &recCntrct.ZZ_CNTRCT_STATUS.Value;
+&sPriorStatus = &recCntrct.GetField(Field.ZZ_CNTRCT_STATUS).PriorValue;
+
+/* -----------------------------------------------------------
+ * Basic header validation
+ * NOTE: Some of this is redundant with the Validator class.
+ * TODO: Consolidate once we fully deprecate the inline checks (IMFSD-4650 backlog)
+ * ----------------------------------------------------------- */
+
+/* Contract end date must be after start date */
+If All(&recCntrct.ZZ_END_DT.Value) Then
+   If &recCntrct.ZZ_END_DT.Value < &recCntrct.ZZ_START_DT.Value Then
+      Error MsgGet(20100, 1, "Contract end date must be on or after start date.");
+   End-If;
+End-If;
+
+/* Total amount required for fixed-price contracts */
+If &recCntrct.ZZ_CNTRCT_TYPE.Value = "FXP" Then
+   If &recCntrct.ZZ_TOTAL_AMT.Value <= 0 Then
+      Error MsgGet(20100, 2, "Fixed-price contracts require a total amount greater than zero.");
+   End-If;
+End-If;
+
+/* Auto-renew requires end date and term months */
+If &recCntrct.ZZ_AUTO_RENEW_FLG.Value = "Y" Then
+   If None(&recCntrct.ZZ_END_DT.Value) Then
+      Error MsgGet(20100, 10, "Auto-renewal contracts must have an end date specified.");
+   End-If;
+   If &recCntrct.ZZ_RENEW_TERM_MTHS.Value <= 0 Then
+      Error MsgGet(20100, 11, "Auto-renewal contracts require renewal term months > 0.");
+   End-If;
+End-If;
+
+/* -----------------------------------------------------------
+ * Line sum validation
+ * For FXP contracts, line amounts must sum to header total.
+ * For BLNK/OPEN types, lines are informational only - don't validate.
+ * ----------------------------------------------------------- */
+If &recCntrct.ZZ_CNTRCT_TYPE.Value = "FXP" Then
+   &rsLines = GetLevel0()(1).GetRowset(Scroll.ZZ_SCM_LINES);
+   &nLineSum = 0;
+   Local integer &i;
+   For &i = 1 To &rsLines.ActiveRowCount
+      If &rsLines(&i).ZZ_SCM_LINES.ZZ_LINE_STATUS.Value <> "DEL" Then
+         &nLineSum = &nLineSum + &rsLines(&i).ZZ_SCM_LINES.ZZ_LINE_AMT.Value;
+      End-If;
+   End-For;
+   
+   /* 0.01 tolerance for rounding - IMFSD-2103 production issue */
+   If Abs(&nLineSum - &recCntrct.ZZ_TOTAL_AMT.Value) > 0.01 Then
+      Error MsgGet(20100, 3, "Line amounts (%1) do not sum to contract total (%2).", &nLineSum, &recCntrct.ZZ_TOTAL_AMT.Value);
+   End-If;
+End-If;
+
+/* -----------------------------------------------------------
+ * Status transition validation using Validator class (IMFSD-3501)
+ * ----------------------------------------------------------- */
+&oValidator = create ZZ_SCM_APP:ContractValidation:Validator(&sBU, &sContractId);
+&bValid = &oValidator.ValidateHeaderForSave(&recCntrct);
+
+If Not &bValid Then
+   /* Validator sets the error messages internally */
+   Error MsgGet(20100, 99, "Validation failed. See messages above.");
+End-If;
+
+/* -----------------------------------------------------------
+ * E-signature check (IMFSD-4201)
+ * If e-sign required and we're trying to go Active, block it
+ * until signature is complete
+ * ----------------------------------------------------------- */
+If &sStatus = "ACT" And &sPriorStatus <> "ACT" Then
+   If &recCntrct.ZZ_ESIGN_REQD.Value = "Y" Then
+      If &recCntrct.ZZ_ESIGN_STATUS.Value <> "CMP" Then
+         Error MsgGet(20100, 50, "Contract cannot be activated until e-signature is complete. Current status: %1", &recCntrct.ZZ_ESIGN_STATUS.Value);
+      End-If;
+   End-If;
+End-If;
+
+/* -----------------------------------------------------------
+ * Budget/Commitment Control check (IMFSD-3102)
+ * When activating a contract, verify budget availability
+ * This was supposed to be real-time via IB but we never got that 
+ * working reliably so it's synchronous here instead.
+ * ----------------------------------------------------------- */
+If &sStatus = "ACT" And &sPriorStatus <> "ACT" Then
+   Local ZZ_SCM_APP:BudgetIntegration:CommitmentCheck &oBudget;
+   &oBudget = create ZZ_SCM_APP:BudgetIntegration:CommitmentCheck();
+   
+   Local boolean &bBudgetOk;
+   &bBudgetOk = &oBudget.CheckAvailability(&sBU, &sContractId);
+   
+   If Not &bBudgetOk Then
+      Error MsgGet(20100, 60, "Budget check failed. Insufficient funds available for this commitment.");
+   End-If;
+End-If;
+
+/* -----------------------------------------------------------
+ * Release total vs contract cap check (IMFSD-1320)
+ * Moved here from FieldChange because users were confused when
+ * it fired on every line entry
+ * ----------------------------------------------------------- */
+If &recCntrct.ZZ_CNTRCT_TYPE.Value = "BLNK" Or &recCntrct.ZZ_CNTRCT_TYPE.Value = "OPEN" Then
+   If &recCntrct.ZZ_CONSUMED_AMT.Value > &recCntrct.ZZ_TOTAL_AMT.Value Then
+      If &recCntrct.ZZ_TOTAL_AMT.Value > 0 Then
+         Warning MsgGet(20100, 20, "Warning: Releases (%1) exceed contract ceiling (%2). Approval may be required.", &recCntrct.ZZ_CONSUMED_AMT.Value, &recCntrct.ZZ_TOTAL_AMT.Value);
+      End-If;
+   End-If;
+End-If;
+
+&oLog.Info("SavePreChange completed successfully");

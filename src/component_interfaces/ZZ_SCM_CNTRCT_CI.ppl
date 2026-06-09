@@ -1,0 +1,178 @@
+/**********************************************************************
+ * Component Interface: ZZ_SCM_CNTRCT_CI
+ * 
+ * CRUD interface for contract header + lines, used by upstream
+ * integrations and batch processes. Wraps the ZZ_SCM_CNTRCT component.
+ *
+ * Properties:
+ *   BUSINESS_UNIT (key, Get/Set)
+ *   ZZ_CONTRACT_ID (key, Get/Set)
+ *   SETID (Get/Set)
+ *   VENDOR_ID (Get/Set)
+ *   DESCR254 (Get/Set)
+ *   ZZ_CNTRCT_STATUS (Get only - can't change status via CI)
+ *   ZZ_CNTRCT_TYPE (Get/Set)
+ *   CURRENCY_CD (Get/Set)
+ *   ZZ_TOTAL_AMT (Get/Set)
+ *   ZZ_CONSUMED_AMT (Get only)
+ *   ZZ_START_DT (Get/Set)
+ *   ZZ_END_DT (Get/Set)
+ *   ZZ_AUTO_RENEW_FLG (Get/Set)
+ *   ZZ_RENEW_TERM_MTHS (Get/Set)
+ *   ZZ_ESIGN_REQD (Get/Set)
+ *   Lines collection (Get/Create)
+ *
+ * Note: Status changes must go through the component or workflow
+ * classes. This CI intentionally does not expose status updates
+ * to prevent bypassing the approval workflow (IMFSD-2600).
+ *
+ * History:
+ *   2018-09-01  rkrishna  IMFSD-1200  Initial
+ *   2021-04-20  jchen     IMFSD-2300  Added line-level access
+ *   2022-03-01  jchen     IMFSD-2600  Removed status set capability
+ **********************************************************************/
+
+/* =============================================
+ * CI PeopleCode: Pre-Build
+ * ============================================= */
+
+/* Pre-Build: Set up search keys */
+/* This runs before the CI attempts to find/create the component */
+
+Local ApiObject &oCI;
+
+/* Standard CI Get pattern */
+method Get
+   /+ Returns Boolean +/
+   
+   /* Populate the CI properties from the component buffer */
+   /* Most properties auto-map to component record fields */
+   /* No custom logic needed for Get */
+   Return True;
+end-method;
+
+
+/* =============================================
+ * CI PeopleCode: Pre-Save
+ * ============================================= */
+
+/* Pre-Save: Validate before saving through CI */
+/* This is SEPARATE from the component SavePreChange event */
+/* Both will fire, but this one fires first */
+
+method PreSave
+   /+ Returns Boolean +/
+   
+   /* Basic CI-level validation */
+   
+   /* Can't create a contract without vendor */
+   If None(%This.VENDOR_ID.Value) Then
+      %This.SetError("VENDOR_ID is required");
+      Return False;
+   End-If;
+   
+   /* Can't create without currency */
+   If None(%This.CURRENCY_CD.Value) Then
+      %This.SetError("CURRENCY_CD is required");
+      Return False;
+   End-If;
+   
+   /* Default type if not specified */
+   If None(%This.ZZ_CNTRCT_TYPE.Value) Then
+      %This.ZZ_CNTRCT_TYPE.Value = "MSTR";
+   End-If;
+   
+   /* Default EFFDT to today */
+   If None(%This.EFFDT.Value) Then
+      %This.EFFDT.Value = %Date;
+   End-If;
+   
+   /* Default status to Draft */
+   If None(%This.ZZ_CNTRCT_STATUS.Value) Then
+      %This.ZZ_CNTRCT_STATUS.Value = "DFT";
+   End-If;
+   
+   /* Set audit fields */
+   %This.LASTUPDOPRID.Value = %OperatorId;
+   %This.LASTUPDDTTM.Value = %DateTime;
+   
+   If None(%This.CREATED_BY.Value) Then
+      %This.CREATED_BY.Value = %OperatorId;
+      %This.DTTM_CREATED.Value = %DateTime;
+   End-If;
+   
+   Return True;
+end-method;
+
+
+/* =============================================
+ * CI Collection: Lines
+ * ============================================= */
+
+/* Line item collection - maps to PS_ZZ_SCM_LINES scroll */
+/* Users of the CI can iterate lines or add new ones */
+
+/*
+ * Example usage from calling PeopleCode:
+ *
+ *   Local ApiObject &oCISession, &oCI;
+ *   &oCISession = %Session;
+ *   &oCI = &oCISession.GetCompIntfc(CompIntfc.ZZ_SCM_CNTRCT_CI);
+ *   
+ *   &oCI.BUSINESS_UNIT = "GL001";
+ *   &oCI.ZZ_CONTRACT_ID = "GL001-2024-000123";
+ *   &oCI.Get();
+ *   
+ *   ! Read existing lines
+ *   Local ApiObject &oLines = &oCI.ZZ_SCM_LINES;
+ *   Local integer &i;
+ *   For &i = 1 To &oLines.Count
+ *     Local ApiObject &oLine = &oLines.Item(&i);
+ *     MessageBox(0,"", 0, 0, "Line " | String(&oLine.ZZ_LINE_NBR) | ": " | String(&oLine.ZZ_LINE_AMT));
+ *   End-For;
+ *   
+ *   ! Add a new line
+ *   Local ApiObject &oNewLine = &oLines.InsertItem(1);
+ *   &oNewLine.ZZ_LINE_NBR = &oLines.Count + 1;
+ *   &oNewLine.DESCR254 = "New service line";
+ *   &oNewLine.ZZ_LINE_AMT = 50000;
+ *   &oNewLine.CURRENCY_CD = "USD";
+ *   &oNewLine.ZZ_LINE_STATUS = "ACT";
+ *   
+ *   &oCI.Save();
+ */
+
+/* Line Pre-Save validation */
+method LinePreSave
+   /+ Returns Boolean +/
+   
+   /* Each line must have an amount */
+   If %This.ZZ_LINE_AMT.Value <= 0 Then
+      /* Only enforce for fixed-price contract types */
+      /* For blanket/open, lines can be zero (informational) */
+      Local string &sType;
+      SQLExec("SELECT ZZ_CNTRCT_TYPE FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID = :2 AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :3 AND ZZ_CONTRACT_ID = :4 AND EFFDT <= %DateIn(:5))", %This.BUSINESS_UNIT.Value, %This.ZZ_CONTRACT_ID.Value, %This.BUSINESS_UNIT.Value, %This.ZZ_CONTRACT_ID.Value, %Date, &sType);
+      
+      If &sType = "FXP" Then
+         %This.SetError("Line amount must be > 0 for fixed-price contracts");
+         Return False;
+      End-If;
+   End-If;
+   
+   /* Default line status */
+   If None(%This.ZZ_LINE_STATUS.Value) Then
+      %This.ZZ_LINE_STATUS.Value = "ACT";
+   End-If;
+   
+   /* Default currency to header currency */
+   If None(%This.CURRENCY_CD.Value) Then
+      Local string &sHdrCurr;
+      SQLExec("SELECT CURRENCY_CD FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :1 AND ZZ_CONTRACT_ID = :2 AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CNTRCT WHERE BUSINESS_UNIT = :3 AND ZZ_CONTRACT_ID = :4 AND EFFDT <= %DateIn(:5))", %This.BUSINESS_UNIT.Value, %This.ZZ_CONTRACT_ID.Value, %This.BUSINESS_UNIT.Value, %This.ZZ_CONTRACT_ID.Value, %Date, &sHdrCurr);
+      %This.CURRENCY_CD.Value = &sHdrCurr;
+   End-If;
+   
+   %This.LASTUPDOPRID.Value = %OperatorId;
+   %This.LASTUPDDTTM.Value = %DateTime;
+   
+   Return True;
+end-method;

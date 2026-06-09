@@ -1,0 +1,100 @@
+/**********************************************************************
+ * Application Engine: ZZ_SCM_VALID
+ * Description: Nightly Batch Validation of Active Contracts
+ * 
+ * Runs the Validator class against all active contracts to identify
+ * data quality issues proactively rather than waiting for users to
+ * hit them when editing contracts.
+ *
+ * Run schedule: Nightly at 04:00
+ * Run control: PS_ZZ_SCM_RUNCTRL with ZZ_PROCESS_TYPE = 'VALD'
+ *
+ * App Engine Structure:
+ *   Section: MAIN
+ *     Step 01: INIT      (PeopleCode)
+ *     Step 02: VALIDATE  (PeopleCode)
+ *     Step 03: NOTIFY    (PeopleCode) - send summary to admin
+ *
+ * History:
+ *   2024-01-15  jchen  IMFSD-4401  Initial creation
+ **********************************************************************/
+
+/* ================================================================
+ * Step 01: INIT
+ * ================================================================ */
+
+import ZZ_SCM_APP:ContractValidation:Validator;
+import ZZ_SCM_APP:Notifications:NotificationHelper;
+import ZZ_SCM_APP:Utilities:Logger;
+
+Local ZZ_SCM_APP:Utilities:Logger &log;
+&log = create ZZ_SCM_APP:Utilities:Logger("ZZ_SCM_VALID");
+&log.Info("Batch validation starting");
+
+Local string &sOprid = ZZ_SCM_AET.OPRID.Value;
+Local string &sRunCntl = ZZ_SCM_AET.RUN_CNTL_ID.Value;
+
+/* Optional BU filter from run control */
+Local string &sBU;
+SQLExec("SELECT BUSINESS_UNIT FROM PS_ZZ_SCM_RUNCTRL WHERE OPRID = :1 AND RUN_CNTL_ID = :2", &sOprid, &sRunCntl, &sBU);
+
+
+/* ================================================================
+ * Step 02: VALIDATE
+ * ================================================================ */
+
+Local SQL &sqlContracts;
+Local string &sCBU, &sCId;
+Local number &nTotal = 0;
+Local number &nIssues = 0;
+
+If All(&sBU) Then
+   &sqlContracts = CreateSQL("SELECT BUSINESS_UNIT, ZZ_CONTRACT_ID FROM PS_ZZ_SCM_CNTRCT WHERE ZZ_CNTRCT_STATUS = 'ACT' AND BUSINESS_UNIT = :1 AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CNTRCT B WHERE B.BUSINESS_UNIT = PS_ZZ_SCM_CNTRCT.BUSINESS_UNIT AND B.ZZ_CONTRACT_ID = PS_ZZ_SCM_CNTRCT.ZZ_CONTRACT_ID AND B.EFFDT <= SYSDATE)", &sBU);
+Else
+   &sqlContracts = CreateSQL("SELECT BUSINESS_UNIT, ZZ_CONTRACT_ID FROM PS_ZZ_SCM_CNTRCT WHERE ZZ_CNTRCT_STATUS = 'ACT' AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CNTRCT B WHERE B.BUSINESS_UNIT = PS_ZZ_SCM_CNTRCT.BUSINESS_UNIT AND B.ZZ_CONTRACT_ID = PS_ZZ_SCM_CNTRCT.ZZ_CONTRACT_ID AND B.EFFDT <= SYSDATE)");
+End-If;
+
+While &sqlContracts.Fetch(&sCBU, &sCId)
+   &nTotal = &nTotal + 1;
+   
+   Local ZZ_SCM_APP:ContractValidation:Validator &oValid;
+   &oValid = create ZZ_SCM_APP:ContractValidation:Validator(&sCBU, &sCId);
+   
+   /* Use batch validation method */
+   Local number &nContractIssues = &oValid.RunBatchValidation();
+   If &nContractIssues > 0 Then
+      &nIssues = &nIssues + 1;
+      &log.Warning("Validation issues for " | &sCBU | "/" | &sCId | ": " | String(&nContractIssues));
+   End-If;
+   
+   /* Commit periodically */
+   If Mod(&nTotal, 100) = 0 Then
+      CommitWork();
+      &log.Info("Progress: " | String(&nTotal) | " contracts checked...");
+   End-If;
+End-While;
+&sqlContracts.Close();
+
+
+/* ================================================================
+ * Step 03: NOTIFY - Send summary to admin
+ * ================================================================ */
+
+If &nIssues > 0 Then
+   /* Send summary notification to SCM admin */
+   Local string &sAdminId;
+   SQLExec("SELECT ZZ_CONFIG_VALUE FROM PS_ZZ_SCM_CONFIG WHERE SETID = 'SHARE' AND ZZ_CONFIG_KEY = 'SCM_ADMIN_OPRID' AND EFF_STATUS = 'A' AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CONFIG WHERE SETID = 'SHARE' AND ZZ_CONFIG_KEY = 'SCM_ADMIN_OPRID' AND EFFDT <= %DateIn(:1))", %Date, &sAdminId);
+   
+   If All(&sAdminId) Then
+      Local ZZ_SCM_APP:Notifications:NotificationHelper &oNotif;
+      &oNotif = create ZZ_SCM_APP:Notifications:NotificationHelper();
+      &oNotif.QueueCustomNotification("", "", &sAdminId, "SCM Batch Validation: " | String(&nIssues) | " contracts with issues", "The nightly validation found " | String(&nIssues) | " contracts with data quality issues out of " | String(&nTotal) | " active contracts checked." | Char(10) | "Please review the process monitor log for details.");
+   End-If;
+End-If;
+
+CommitWork();
+
+&log.Info("===== ZZ_SCM_VALID SUMMARY =====");
+&log.Info("Contracts checked: " | String(&nTotal));
+&log.Info("Contracts with issues: " | String(&nIssues));
+&log.Info("================================");

@@ -1,0 +1,76 @@
+/**********************************************************************
+ * Application Engine: ZZ_SCM_CACHE
+ * Description: Cache Flush Utility
+ * 
+ * Clears cached configuration data after changes to PS_ZZ_SCM_CONFIG.
+ * Required because the SCM module caches some config values in memory
+ * for performance, and changes don't take effect until cache is flushed.
+ *
+ * In a perfect world we wouldn't need this - the config table is small
+ * enough that caching shouldn't matter. But rkrishna added caching
+ * early on to avoid repeated SQL in validation loops, and removing it
+ * now would require retesting everything. So here we are.
+ *
+ * Run: On-demand after config changes (not scheduled)
+ * Run control: PS_ZZ_SCM_RUNCTRL with ZZ_PROCESS_TYPE = 'CACH'
+ *
+ * App Engine Structure:
+ *   Section: MAIN
+ *     Step 01: FLUSH    - Clear server cache (PeopleCode)
+ *     Step 02: VERIFY   - Verify fresh data loads (PeopleCode)
+ *
+ * History:
+ *   2019-09-01  rkrishna  IMFSD-1700  Initial
+ *   2020-05-15  mbartlett IMFSD-1900  Added IB cache flush
+ **********************************************************************/
+
+/* ================================================================
+ * Step 01: FLUSH
+ * ================================================================ */
+
+import ZZ_SCM_APP:Utilities:Logger;
+
+Local ZZ_SCM_APP:Utilities:Logger &log;
+&log = create ZZ_SCM_APP:Utilities:Logger("ZZ_SCM_CACHE");
+
+&log.Info("Cache flush initiated by " | %OperatorId);
+
+/* Flush the PeopleSoft row-level cache for config records */
+/* This forces the next access to re-read from the database */
+Local Rowset &rsFlush;
+&rsFlush = CreateRowset(Record.ZZ_SCM_CONFIG);
+&rsFlush.Flush();
+
+/* Also flush the component processor cache */
+/* This is belt-and-suspenders but users kept complaining about stale data */
+FlushBulkCache();
+
+/* Clear IB gateway cache if IB config was changed (IMFSD-1900) */
+/* The gateway caches service operation routing and connector info */
+try
+   %IntBroker.FlushCache();
+   &log.Info("Integration Broker cache flushed");
+catch Exception &exIB
+   &log.Warning("IB cache flush failed (may not be needed): " | &exIB.ToString());
+end-try;
+
+CommitWork();
+&log.Info("Cache flush complete");
+
+
+/* ================================================================
+ * Step 02: VERIFY
+ * ================================================================ */
+
+/* Quick verification - read a config value to confirm fresh data */
+Local string &sTestVal;
+SQLExec("SELECT ZZ_CONFIG_VALUE FROM PS_ZZ_SCM_CONFIG WHERE SETID = 'SHARE' AND ZZ_CONFIG_KEY = 'CACHE_TEST_KEY' AND EFFDT = (SELECT MAX(EFFDT) FROM PS_ZZ_SCM_CONFIG WHERE SETID = 'SHARE' AND ZZ_CONFIG_KEY = 'CACHE_TEST_KEY' AND EFFDT <= %DateIn(:1))", %Date, &sTestVal);
+
+/* If the test key exists, log it. If not, that's fine - it's optional */
+If All(&sTestVal) Then
+   &log.Info("Verification read: CACHE_TEST_KEY = " | &sTestVal);
+Else
+   &log.Info("CACHE_TEST_KEY not configured (optional)");
+End-If;
+
+MessageBox(0, "", 0, 0, "ZZ_SCM_CACHE complete. All caches flushed successfully.");
